@@ -1,93 +1,65 @@
 import { prisma } from "../prisma/client.js";
-import { releaseOwnedSeats, withShowtimeLock } from "./booking-transaction.js";
-import type { BookingTransaction } from "./booking-transaction.js";
+import type { Prisma } from "../../../generated/prisma/client.js";
 
-// Caller holds the showtime lock. Pending provider results retain ownership,
-// including after protectUntil. The reconciliation worker resolves those rows.
-export async function expireInShowtime(
-  tx: BookingTransaction,
+export type BookingTransaction = Prisma.TransactionClient;
+
+// Every writer in the booking lifecycle locks the screening first. ReadCommitted
+// makes the reads after a lock wait see the latest committed owner and state.
+export function withShowtimeLock<T>(
   showtimeId: string,
-  now = new Date(),
-): Promise<void> {
-  const due = await tx.booking.findMany({
-    where: {
-      showtimeId,
-      status: "PENDING",
-      expiresAt: { lte: now },
-      payments: { none: { status: "PENDING" } },
+  run: (tx: BookingTransaction) => Promise<T>,
+): Promise<T> {
+  return prisma.$transaction(
+    async (tx) => {
+      await tx.$queryRaw`SELECT id FROM showtimes WHERE id = ${showtimeId} FOR UPDATE`;
+      return run(tx);
     },
-    select: { id: true, reservationId: true },
-  });
-  for (const booking of due) {
-    await tx.booking.update({
-      where: { id: booking.id },
-      data: { status: "EXPIRED" },
-    });
-    await releaseOwnedSeats(tx, booking.id);
-    if (booking.reservationId)
-      await tx.reservation.update({
-        where: { id: booking.reservationId },
-        data: { status: "EXPIRED" },
-      });
-  }
-  const orphaned = await tx.reservation.findMany({
-    where: {
-      showtimeId,
-      status: "ACTIVE",
-      startBy: { lte: now },
-      booking: null,
-    },
-    select: { id: true },
-  });
-  const ids = orphaned.map((item) => item.id);
-  if (ids.length) {
-    await tx.showtimeSeat.updateMany({
-      where: {
-        reservationId: { in: ids },
-        status: "HELD",
-        ownerBookingId: null,
-      },
-      data: {
-        status: "AVAILABLE",
-        reservationId: null,
-        heldByUserId: null,
-        holdExpiresAt: null,
-      },
-    });
-    await tx.reservation.updateMany({
-      where: { id: { in: ids }, status: "ACTIVE" },
-      data: { status: "EXPIRED" },
-    });
-  }
+    { isolationLevel: "ReadCommitted", maxWait: 10_000, timeout: 15_000 },
+  );
 }
 
-export async function expireStaleBookings(
-  scope: { bookingId?: string; userId?: string; showtimeId?: string } = {},
-): Promise<void> {
-  const rows = await prisma.reservation.findMany({
-    where: {
-      status: "ACTIVE",
-      startBy: { lte: new Date() },
-      OR: [
-        { booking: null },
-        {
-          booking: {
-            status: "PENDING",
-            payments: { none: { status: "PENDING" } },
-          },
-        },
-      ],
-      ...(scope.userId ? { userId: scope.userId } : {}),
-      ...(scope.showtimeId ? { showtimeId: scope.showtimeId } : {}),
-      ...(scope.bookingId ? { booking: { id: scope.bookingId } } : {}),
+export async function releaseOwnedSeats(
+  tx: BookingTransaction,
+  bookingId: string,
+): Promise<number> {
+  const result = await tx.showtimeSeat.updateMany({
+    where: { ownerBookingId: bookingId, status: { in: ["HELD", "BOOKED"] } },
+    data: {
+      status: "AVAILABLE",
+      reservationId: null,
+      ownerBookingId: null,
+      heldByUserId: null,
+      holdExpiresAt: null,
     },
-    select: { showtimeId: true },
-    distinct: ["showtimeId"],
-    take: 100,
-    orderBy: { startBy: "asc" },
   });
-  for (const row of rows)
-    await withShowtimeLock(row.showtimeId, (tx) =>
-      expireInShowtime(tx, row.showtimeId),
-    );
+  return result.count;
+}
+
+export async function recordRefundObligation(
+  tx: BookingTransaction,
+  paymentId: string,
+  reason: string,
+): Promise<void> {
+  const payment = await tx.payment.findUniqueOrThrow({
+    where: { id: paymentId },
+  });
+  if (payment.status === "REFUNDED") return;
+  await tx.refund.upsert({
+    where: { paymentId },
+    update: {},
+    create: {
+      paymentId,
+      refundCode: `REF${paymentId.replaceAll("-", "")}`,
+      amount: payment.amount,
+      reason,
+      status: "PENDING",
+    },
+  });
+  await tx.payment.update({
+    where: { id: paymentId },
+    data: { status: "REFUND_PENDING" },
+  });
+  await tx.paymentEvent.create({
+    data: { paymentId, source: "BUSINESS", outcome: "REFUND_REQUIRED" },
+  });
 }
