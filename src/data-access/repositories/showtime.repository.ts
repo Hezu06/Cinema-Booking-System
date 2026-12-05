@@ -1,3 +1,5 @@
+import { expireStaleBookings } from "./booking-expiration.js";
+import { withShowtimeLock } from "./booking-transaction.js";
 import { prisma } from "../prisma/client.js";
 import type {
   CreateShowtimeData,
@@ -86,21 +88,7 @@ export class PrismaShowtimeRepository implements ShowtimeRepository {
   }
 
   async findSeats(showtimeId: string): Promise<ShowtimeSeatView[]> {
-    const now = new Date();
-    // Opportunistically release expired held seats for this showtime
-    await prisma.showtimeSeat.updateMany({
-      where: {
-        showtimeId,
-        status: "HELD",
-        holdExpiresAt: { lte: now },
-      },
-      data: {
-        status: "AVAILABLE",
-        heldByUserId: null,
-        holdExpiresAt: null,
-      },
-    });
-
+    await expireStaleBookings({ showtimeId });
     const seats = await prisma.showtimeSeat.findMany({
       where: { showtimeId, seat: { active: true } },
       include: { seat: true },
@@ -153,7 +141,11 @@ export class PrismaShowtimeRepository implements ShowtimeRepository {
     if (!current) return null;
 
     try {
-      const updated = await prisma.$transaction(async (transaction) => {
+      const updated = await withShowtimeLock(id, async (transaction) => {
+        const owned = await transaction.showtimeSeat.count({ where: { showtimeId: id, status: { in: ["HELD", "BOOKED"] } } });
+        if (owned && (data.roomId !== undefined || data.status !== undefined || data.startTime !== undefined)) {
+          throw new ConflictError("Không thể thay đổi suất chiếu có ghế đang giữ hoặc đã đặt");
+        }
         const result = await transaction.showtime.update({
           where: { id },
           data: {
