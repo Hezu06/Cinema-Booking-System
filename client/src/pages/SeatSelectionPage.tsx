@@ -33,7 +33,6 @@ export const SeatSelectionPage: React.FC = () => {
 
         // Check if any seat currently in selectedSeatIds was held or booked by someone else
         setSelectedSeatIds((prevSelected) => {
-          const now = new Date();
           return prevSelected.filter((seatId) => {
             const currentSeat = loadedSeats.find((s) => s.id === seatId);
             if (!currentSeat) return false;
@@ -41,7 +40,7 @@ export const SeatSelectionPage: React.FC = () => {
               setError(`Ghế ${currentSeat.seat.rowLabel}${currentSeat.seat.seatNumber} vừa được khách hàng khác đặt mua.`);
               return false;
             }
-            const isHoldActive = !!currentSeat.holdExpiresAt && new Date(currentSeat.holdExpiresAt) > now;
+            const isHoldActive = currentSeat.status === 'HELD';
             const isHeldByOther =
               currentSeat.status === 'HELD' &&
               isHoldActive &&
@@ -182,7 +181,7 @@ export const SeatSelectionPage: React.FC = () => {
         setSelectedSeatIds([]);
         sessionStorage.removeItem('ticketor_pending_booking_id');
         sessionStorage.removeItem('ticketor_booking_draft');
-        setError('Thời gian giữ ghế đã hết hạn. Ghế đã được tự động mở lại.');
+        setError('Đã hết thời gian bắt đầu thanh toán. Trạng thái ghế đang được cập nhật.');
         fetchShowtimeAndSeats();
         clearInterval(interval);
       }
@@ -192,8 +191,7 @@ export const SeatSelectionPage: React.FC = () => {
   }, [userHoldExpiresAt]);
 
   const handleSeatClick = (seat: ShowtimeSeat) => {
-    const now = new Date();
-    const isHoldActive = !!seat.holdExpiresAt && new Date(seat.holdExpiresAt) > now;
+    const isHoldActive = seat.status === 'HELD';
     const isHeldByOther =
       seat.status === 'HELD' &&
       isHoldActive &&
@@ -263,6 +261,7 @@ export const SeatSelectionPage: React.FC = () => {
           selectedSeats,
           totalSeatsAmount: totalAmount,
           holdExpiresAt,
+          reservationId: res.data.reservationId,
         })
       );
 
@@ -273,6 +272,7 @@ export const SeatSelectionPage: React.FC = () => {
           selectedSeats,
           totalSeatsAmount: totalAmount,
           holdExpiresAt,
+          reservationId: res.data.reservationId,
         },
       });
     } catch (err: any) {
@@ -294,7 +294,10 @@ export const SeatSelectionPage: React.FC = () => {
   const handleReleaseMyHold = async () => {
     if (!showtimeId || !user) return;
     try {
-      await api.releaseSeats({ showtimeId, showtimeSeatIds: selectedSeatIds });
+      const reservationId = seats.find((seat) => seat.heldByUserId === user.id && seat.reservationId)?.reservationId;
+      if (!reservationId) throw new Error('Không tìm thấy lượt giữ ghế. Vui lòng tải lại trang.');
+      const result = await api.releaseSeats({ reservationId, showtimeId, showtimeSeatIds: selectedSeatIds });
+      if (!result.success) throw new Error(result.message || 'Chưa thể giải phóng ghế.');
       sessionStorage.removeItem('ticketor_pending_booking_id');
       sessionStorage.removeItem('ticketor_booking_draft');
       setSelectedSeatIds([]);
@@ -303,7 +306,7 @@ export const SeatSelectionPage: React.FC = () => {
       setError(null);
       fetchShowtimeAndSeats();
     } catch (err) {
-      console.error('Failed to release hold:', err);
+      setError(err instanceof Error ? err.message : 'Không thể giải phóng ghế.');
     }
   };
 
@@ -338,8 +341,7 @@ export const SeatSelectionPage: React.FC = () => {
   // Render individual seat item
   const renderSeat = (stSeat: ShowtimeSeat, rowLabel: string) => {
     const isSelected = selectedSeatIds.includes(stSeat.id);
-    const now = new Date();
-    const isHoldActive = !!stSeat.holdExpiresAt && new Date(stSeat.holdExpiresAt) > now;
+    const isHoldActive = stSeat.status === 'HELD';
     const isHeldByOther =
       stSeat.status === 'HELD' &&
       isHoldActive &&

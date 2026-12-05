@@ -26,6 +26,7 @@ export class PaymentController {
       request.body.bookingId,
       ipAddress,
       request.body.bankCode,
+      request.get("Idempotency-Key"),
     );
     return response.status(201).json({ success: true, message: "VNPAY payment URL created", data });
   });
