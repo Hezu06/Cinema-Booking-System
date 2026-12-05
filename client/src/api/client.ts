@@ -48,6 +48,17 @@ async function request<T = any>(endpoint: string, options: RequestInit = {}): Pr
   return data;
 }
 
+// Persist before fetch so a lost response or refresh replays the same operation.
+function checkoutKey(bookingId: string, bankCode?: string): string {
+  const storageKey = `ticketor_checkout_key:${bookingId}:${bankCode ?? ''}`;
+  let key = sessionStorage.getItem(storageKey);
+  if (!key) {
+    key = crypto.randomUUID();
+    sessionStorage.setItem(storageKey, key);
+  }
+  return key;
+}
+
 export const api = {
   // Auth
   login: (credentials: { email: string; password: string }) =>
@@ -129,12 +140,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  releaseSeats: (payload: { showtimeId: string; showtimeSeatIds?: string[] }) =>
+  releaseSeats: (payload: { reservationId: string; showtimeId: string; showtimeSeatIds?: string[] }) =>
     request<{ releasedCount: number }>('/bookings/release', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  createBooking: (payload: { showtimeId: string; showtimeSeatIds: string[] }) =>
+  createBooking: (payload: { reservationId: string; showtimeId: string; showtimeSeatIds: string[] }) =>
     request('/bookings', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -154,6 +165,7 @@ export const api = {
   createVnpayPayment: (bookingId: string, bankCode?: string) =>
     request<{ payment: Payment; paymentUrl: string }>('/payments/vnpay/create', {
       method: 'POST',
+      headers: { 'Idempotency-Key': checkoutKey(bookingId, bankCode) },
       body: JSON.stringify({ bookingId, ...(bankCode ? { bankCode } : {}) }),
     }),
   getBookingPayments: (bookingId: string) =>
