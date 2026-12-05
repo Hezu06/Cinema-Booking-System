@@ -9,13 +9,20 @@ const PORT = Number(process.env.PORT ?? 3000);
 const server = app.listen(PORT, () => {
   console.log(`Cinema Booking System API running on port ${PORT}`);
   container.bookingExpirationWorker.start();
+  container.outboxWorker.start();
+  container.paymentReconciliationWorker.start();
 });
 
 const gracefulShutdown = (signal: string) => {
   console.log(`Received ${signal}. Shutting down gracefully...`);
-  container.bookingExpirationWorker.stop();
+  const workersStopped = Promise.all([
+    container.bookingExpirationWorker.stop(),
+    container.outboxWorker.stop(),
+    container.paymentReconciliationWorker.stop(),
+  ]);
   server.close(async () => {
     try {
+      await workersStopped;
       await Promise.allSettled([prisma.$disconnect(), closeRedis()]);
       console.log("Database and Redis disconnected. Server closed cleanly.");
       process.exit(0);

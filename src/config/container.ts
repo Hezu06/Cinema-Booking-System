@@ -1,3 +1,5 @@
+import { OutboxWorker } from "../infrastructure/workers/outbox.worker.js";
+import { PaymentReconciliationWorker } from "../infrastructure/workers/payment-reconciliation.worker.js";
 // 1. Domain Interfaces
 import type { UserRepository } from "../business/interfaces/user.interface.js";
 import type {
@@ -127,6 +129,8 @@ export class Container {
   readonly paymentController: PaymentController;
 
   // 5. Background Workers
+  readonly outboxWorker: OutboxWorker;
+  readonly paymentReconciliationWorker: PaymentReconciliationWorker;
   readonly bookingExpirationWorker: BookingExpirationWorker;
 
   constructor(overrides: ContainerOverrides = {}) {
@@ -205,6 +209,9 @@ export class Container {
     this.showtimeController = new ShowtimeController(this.showtimeService);
     this.bookingController = new BookingController(this.bookingService);
     this.paymentController = new PaymentController(this.paymentService);
+
+    this.outboxWorker = new OutboxWorker(this.bookingRepository, this.emailGateway);
+    this.paymentReconciliationWorker = new PaymentReconciliationWorker(this.vnpayGateway, this.paymentRepository);
 
     // 5. Initialize Background Workers
     this.bookingExpirationWorker =
