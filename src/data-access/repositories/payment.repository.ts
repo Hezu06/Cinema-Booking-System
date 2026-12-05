@@ -1,222 +1,405 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { prisma } from "../prisma/client.js";
 import type {
-  CreatePaymentData,
+  CheckoutData,
   PaymentBookingContext,
   PaymentCallbackResult,
   PaymentRepository,
   ProcessPaymentCallbackData,
 } from "../../business/interfaces/payment.interface.js";
-import type { PaymentView, RefundView } from "../../business/models/payment.model.js";
+import type { PaymentView } from "../../business/models/payment.model.js";
+import {
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+} from "../../shared/errors/index.js";
+import {
+  releaseOwnedSeats,
+  recordRefundObligation,
+  withShowtimeLock,
+} from "./booking-transaction.js";
 import { expireStaleBookings } from "./booking-expiration.js";
 
 const paymentInclude = { refund: true } as const;
-type RawPayment = NonNullable<Awaited<ReturnType<typeof prisma.payment.findFirst<{ include: typeof paymentInclude }>>>>;
-
-function mapRefund(raw: RawPayment["refund"]): RefundView | null {
-  return raw ? { ...raw, amount: Number(raw.amount) } : null;
-}
-
+type RawPayment = NonNullable<
+  Awaited<
+    ReturnType<
+      typeof prisma.payment.findFirst<{ include: typeof paymentInclude }>
+    >
+  >
+>;
 function mapPayment(raw: RawPayment): PaymentView {
+  // Explicitly project public fields. checkoutUrl, lease data and internal query
+  // metadata must never leak through payment listing endpoints.
   return {
-    ...raw,
+    id: raw.id,
+    bookingId: raw.bookingId,
+    txnRef: raw.txnRef,
     amount: Number(raw.amount),
-    refund: mapRefund(raw.refund),
+    method: raw.method,
+    status: raw.status,
+    transactionNo: raw.transactionNo,
+    bankCode: raw.bankCode,
+    responseCode: raw.responseCode,
+    transactionStatus: raw.transactionStatus,
+    payDate: raw.payDate,
+    createdAt: raw.createdAt,
+    updatedAt: raw.updatedAt,
+    refund: raw.refund
+      ? { ...raw.refund, amount: Number(raw.refund.amount) }
+      : null,
   };
 }
 
 export class PrismaPaymentRepository implements PaymentRepository {
-  async findBookingContext(bookingId: string): Promise<PaymentBookingContext | null> {
+  async findBookingContext(
+    bookingId: string,
+  ): Promise<PaymentBookingContext | null> {
     await expireStaleBookings({ bookingId });
-    const booking = await prisma.booking.findUnique({
-      where: { id: bookingId },
-      select: {
-        id: true,
-        userId: true,
-        bookingCode: true,
-        totalAmount: true,
-        status: true,
-        expiresAt: true,
-      },
-    });
-    return booking ? { ...booking, totalAmount: Number(booking.totalAmount) } : null;
+    const row = await prisma.booking.findUnique({ where: { id: bookingId } });
+    return row
+      ? {
+          id: row.id,
+          userId: row.userId,
+          bookingCode: row.bookingCode,
+          totalAmount: Number(row.totalAmount),
+          status: row.status,
+          expiresAt: row.expiresAt,
+        }
+      : null;
   }
 
-  async create(data: CreatePaymentData): Promise<PaymentView> {
-    const payment = await prisma.payment.create({
-      data: {
-        bookingId: data.bookingId,
-        txnRef: data.txnRef,
-        amount: data.amount,
-      },
-      include: paymentInclude,
+  async createOrReuseCheckout(
+    data: CheckoutData,
+    sign: (
+      payment: PaymentView,
+      bookingCode: string,
+      expiresAt: Date,
+    ) => string,
+  ) {
+    const context = await prisma.booking.findUnique({
+      where: { id: data.bookingId },
+      select: { showtimeId: true },
     });
-    return mapPayment(payment);
+    if (!context) throw new NotFoundError("Booking không tồn tại");
+    return withShowtimeLock(context.showtimeId, async (tx) => {
+      const booking = await tx.booking.findUniqueOrThrow({
+        where: { id: data.bookingId },
+        include: { bookingSeats: true, showtime: true },
+      });
+      if (booking.userId !== data.userId)
+        throw new ForbiddenError("Bạn không có quyền thanh toán đơn này");
+      const bank = data.bankCode ?? "";
+      const fingerprint = createHash("sha256")
+        .update(JSON.stringify([booking.id, bank]))
+        .digest("hex");
+      const previous = await tx.checkoutKey.findUnique({
+        where: { bookingId_key: { bookingId: booking.id, key: data.key } },
+        include: { payment: { include: paymentInclude } },
+      });
+      if (previous) {
+        if (previous.fingerprint !== fingerprint)
+          throw new ConflictError(
+            "Idempotency-Key đã được dùng với nội dung khác",
+          );
+        if (!previous.payment.checkoutUrl)
+          throw new ConflictError("Không thể phục hồi URL thanh toán cũ");
+        return {
+          payment: mapPayment(previous.payment),
+          paymentUrl: previous.payment.checkoutUrl,
+        };
+      }
+      const now = new Date();
+      if (
+        booking.status !== "PENDING" ||
+        !booking.expiresAt ||
+        booking.expiresAt <= now ||
+        booking.showtime.startTime <= now ||
+        booking.showtime.status !== "SCHEDULED"
+      )
+        throw new ConflictError(
+          "Đơn không còn trong thời gian bắt đầu thanh toán",
+        );
+      const owned = await tx.showtimeSeat.count({
+        where: {
+          ownerBookingId: booking.id,
+          reservationId: booking.reservationId,
+          status: "HELD",
+          holdExpiresAt: { gt: now },
+        },
+      });
+      if (
+        !booking.reservationId ||
+        !owned ||
+        owned !== booking.bookingSeats.length
+      )
+        throw new ConflictError("Đơn không còn giữ đủ ghế");
+      let payment = await tx.payment.findFirst({
+        where: { bookingId: booking.id, status: "PENDING" },
+        include: paymentInclude,
+      });
+      if (payment && (payment.checkoutBank ?? "") !== bank)
+        throw new ConflictError(
+          "Đã có lần thanh toán đang chờ với lựa chọn ngân hàng khác",
+        );
+      if (!payment) {
+        const protectUntil = new Date(
+          Math.min(
+            booking.expiresAt.getTime() + 120_000,
+            booking.showtime.startTime.getTime(),
+          ),
+        );
+        payment = await tx.payment.create({
+          data: {
+            bookingId: booking.id,
+            txnRef: `PAY${randomUUID().replaceAll("-", "").toUpperCase()}`,
+            amount: booking.totalAmount,
+            checkoutBank: bank,
+            protectUntil,
+            nextCheckAt: protectUntil,
+          },
+          include: paymentInclude,
+        });
+        const checkoutUrl = sign(
+          mapPayment(payment),
+          booking.bookingCode,
+          booking.expiresAt,
+        );
+        payment = await tx.payment.update({
+          where: { id: payment.id },
+          data: { checkoutUrl },
+          include: paymentInclude,
+        });
+        await tx.showtimeSeat.updateMany({
+          where: { ownerBookingId: booking.id, status: "HELD" },
+          data: { holdExpiresAt: protectUntil },
+        });
+        await tx.paymentEvent.create({
+          data: {
+            paymentId: payment.id,
+            source: "CHECKOUT",
+            outcome: "CREATED",
+          },
+        });
+      }
+      if (!payment.checkoutUrl)
+        throw new ConflictError("Lần thanh toán cũ chưa có URL, cần đối soát");
+      await tx.checkoutKey.create({
+        data: {
+          bookingId: booking.id,
+          key: data.key,
+          fingerprint,
+          paymentId: payment.id,
+        },
+      });
+      return { payment: mapPayment(payment), paymentUrl: payment.checkoutUrl };
+    });
   }
 
-  async findByTxnRef(txnRef: string): Promise<PaymentView | null> {
+  async findByTxnRef(txnRef: string) {
     const payment = await prisma.payment.findUnique({
       where: { txnRef },
       include: paymentInclude,
     });
     return payment ? mapPayment(payment) : null;
   }
-
-  async findByBookingId(bookingId: string): Promise<PaymentView[]> {
-    const payments = await prisma.payment.findMany({
-      where: { bookingId },
-      include: paymentInclude,
-      orderBy: { createdAt: "desc" },
-    });
-    return payments.map(mapPayment);
+  async findByBookingId(bookingId: string) {
+    return (
+      await prisma.payment.findMany({
+        where: { bookingId },
+        include: paymentInclude,
+        orderBy: { createdAt: "desc" },
+      })
+    ).map(mapPayment);
   }
 
   async processCallback(
     data: ProcessPaymentCallbackData,
-    ticketCodeGenerator: (bookingCode: string, index: number) => string,
+    ticketCodeGenerator: (code: string, index: number) => string,
   ): Promise<PaymentCallbackResult> {
-    return prisma.$transaction(async (tx) => {
-      const payment = await tx.payment.findUnique({
+    const context = await prisma.payment.findUnique({
+      where: { txnRef: data.txnRef },
+      select: { booking: { select: { showtimeId: true } } },
+    });
+    if (!context) return { rspCode: "01", message: "Order not found" };
+    return withShowtimeLock(context.booking.showtimeId, async (tx) => {
+      const payment = await tx.payment.findUniqueOrThrow({
         where: { txnRef: data.txnRef },
-        include: { booking: { include: { bookingSeats: true } }, refund: true },
+        include: {
+          ...paymentInclude,
+          booking: { include: { bookingSeats: true, showtime: true } },
+        },
       });
-      if (!payment) return { rspCode: "01", message: "Order not found" };
-      if (Number(payment.amount) !== data.amount) return { rspCode: "04", message: "Invalid amount" };
-      if (payment.status !== "PENDING") return { rspCode: "02", message: "Order already confirmed", payment: mapPayment(payment), newlyConfirmed: false };
-
-      const success = data.responseCode === "00" && data.transactionStatus === "00";
+      if (
+        !Number.isFinite(data.amount) ||
+        Number(payment.amount) !== data.amount
+      )
+        return { rspCode: "04", message: "Invalid amount" };
+      if (
+        data.leaseToken &&
+        (payment.leaseToken !== data.leaseToken ||
+          !payment.leaseUntil ||
+          payment.leaseUntil <= new Date())
+      )
+        return { rspCode: "02", message: "Stale reconciliation lease" };
+      const success =
+        data.responseCode === "00" && data.transactionStatus === "00";
+      const failure =
+        data.transactionStatus === "02" && data.responseCode !== "07";
+      if (
+        ["SUCCESS", "REFUND_PENDING", "REFUNDED"].includes(payment.status) ||
+        (!success && payment.status !== "PENDING")
+      ) {
+        return {
+          rspCode: "02",
+          message: "Order already processed",
+          payment: mapPayment(payment),
+          newlyConfirmed: false,
+        };
+      }
+      await tx.paymentEvent.create({
+        data: {
+          paymentId: payment.id,
+          source: data.source ?? "IPN",
+          outcome: success ? "SUCCESS" : failure ? "FINAL_FAILURE" : "UNKNOWN",
+          responseCode: data.responseCode,
+          transactionStatus: data.transactionStatus,
+          transactionNo: data.transactionNo ?? null,
+        },
+      });
+      if (!success && !failure)
+        return {
+          rspCode: "00",
+          message: "Result retained for reconciliation",
+          payment: mapPayment(payment),
+        };
       const gatewayData = {
         responseCode: data.responseCode,
         transactionStatus: data.transactionStatus,
-        ...(data.transactionNo !== undefined ? { transactionNo: data.transactionNo } : {}),
-        ...(data.bankCode !== undefined ? { bankCode: data.bankCode } : {}),
-        ...(data.payDate !== undefined ? { payDate: data.payDate } : {}),
+        ...(data.transactionNo ? { transactionNo: data.transactionNo } : {}),
+        ...(data.bankCode ? { bankCode: data.bankCode } : {}),
+        ...(data.payDate ? { payDate: data.payDate } : {}),
+        leaseToken: null,
+        leaseUntil: null,
+        nextCheckAt: null,
       };
-
-      if (!success) {
-        const failed = await tx.payment.updateMany({
-          where: { id: payment.id, status: "PENDING" },
-          data: { ...gatewayData, status: "FAILED" },
-        });
-        if (failed.count === 0) return { rspCode: "02", message: "Order already confirmed" };
-
-        const bookingExpired = !payment.booking.expiresAt || payment.booking.expiresAt <= new Date();
-        const nextBookingStatus = bookingExpired ? "EXPIRED" : "CANCELLED";
-
-        if (payment.booking.status === "PENDING") {
-          await tx.booking.update({
-            where: { id: payment.bookingId },
-            data: { status: nextBookingStatus },
-          });
-
-          const ids = payment.booking.bookingSeats.map((seat) => seat.showtimeSeatId);
-          await tx.showtimeSeat.updateMany({
-            where: { id: { in: ids }, status: "HELD", heldByUserId: payment.booking.userId },
-            data: { status: "AVAILABLE", heldByUserId: null, holdExpiresAt: null },
-          });
-        }
-
-        const updated = await tx.payment.findUnique({ where: { id: payment.id }, include: paymentInclude });
-        return {
-          rspCode: "00",
-          message: data.responseCode === "24" ? "Customer cancelled transaction" : "Payment failed",
-          payment: updated ? mapPayment(updated) : undefined,
-          newlyConfirmed: false,
-        };
-      } else {
-        if (payment.booking.status !== "PENDING") return { rspCode: "02", message: "Order already confirmed" };
-        const claimed = await tx.payment.updateMany({
-          where: { id: payment.id, status: "PENDING" },
+      const booking = payment.booking;
+      let newlyConfirmed = false;
+      if (success) {
+        await tx.payment.update({
+          where: { id: payment.id },
           data: { ...gatewayData, status: "SUCCESS" },
         });
-        if (claimed.count === 0) return { rspCode: "02", message: "Order already confirmed" };
-
-        const confirmed = await tx.booking.updateMany({
-          where: { id: payment.bookingId, status: "PENDING" },
-          data: { status: "CONFIRMED" },
-        });
-        if (confirmed.count === 0) {
-          await tx.payment.update({ where: { id: payment.id }, data: { status: "REFUNDED" } });
-          await tx.refund.create({
-            data: {
-              paymentId: payment.id,
-              refundCode: `REF-CLOSED-${Date.now().toString(36).toUpperCase()}-${randomUUID().slice(0, 6).toUpperCase()}`,
-              amount: payment.amount,
-              reason: "Payment completed after the booking was closed",
-              status: "SUCCESS",
-              completedAt: new Date(),
-            },
-          });
-          const refunded = await tx.payment.findUnique({ where: { id: payment.id }, include: paymentInclude });
-          return {
-            rspCode: "00",
-            message: "Payment received for a closed booking and refunded",
-            ...(refunded ? { payment: mapPayment(refunded) } : {}),
-            newlyConfirmed: false,
-          };
-        }
-
-        const seatIds = payment.booking.bookingSeats.map((seat) => seat.showtimeSeatId);
-        const booked = await tx.showtimeSeat.updateMany({
+        const count = await tx.showtimeSeat.count({
           where: {
-            id: { in: seatIds },
+            ownerBookingId: booking.id,
+            reservationId: booking.reservationId,
             status: "HELD",
-            heldByUserId: payment.booking.userId,
-            holdExpiresAt: { gt: new Date() },
           },
-          data: { status: "BOOKED", heldByUserId: null, holdExpiresAt: null },
         });
-        if (booked.count !== seatIds.length) {
-          // The gateway reports success after the local seat hold expired. Keep
-          // the system consistent by closing the booking and recording an
-          // immediate full simulated refund.
-          await tx.booking.update({ where: { id: payment.bookingId }, data: { status: "EXPIRED" } });
+        // Verified success may arrive after the local protection timer. Ownership
+        // and booking state decide fulfillment, so a delayed worker cannot steal seats.
+        if (
+          booking.status === "PENDING" &&
+          booking.reservationId &&
+          count > 0 &&
+          count === booking.bookingSeats.length &&
+          booking.showtime.status === "SCHEDULED" &&
+          booking.showtime.startTime > new Date()
+        ) {
+          await tx.booking.update({
+            where: { id: booking.id },
+            data: { status: "CONFIRMED" },
+          });
           await tx.showtimeSeat.updateMany({
-            where: { id: { in: seatIds } },
-            data: { status: "AVAILABLE", heldByUserId: null, holdExpiresAt: null },
+            where: {
+              ownerBookingId: booking.id,
+              status: "HELD",
+              reservationId: booking.reservationId,
+            },
+            data: { status: "BOOKED", heldByUserId: null, holdExpiresAt: null },
           });
-          await tx.payment.update({
-            where: { id: payment.id },
-            data: { ...gatewayData, status: "REFUNDED" },
+          await tx.reservation.update({
+            where: { id: booking.reservationId },
+            data: { status: "CONSUMED" },
           });
-          await tx.refund.create({
+          await tx.ticket.createMany({
+            data: booking.bookingSeats.map((seat, index) => {
+              const ticketCode = ticketCodeGenerator(
+                booking.bookingCode,
+                index,
+              );
+              return {
+                bookingId: booking.id,
+                bookingSeatId: seat.id,
+                ticketCode,
+                qrCode: `TICKET:${ticketCode}`,
+                status: "VALID" as const,
+              };
+            }),
+          });
+          await tx.outboxMessage.create({
             data: {
-              paymentId: payment.id,
-              refundCode: `REF-LATE-${Date.now().toString(36).toUpperCase()}-${randomUUID().slice(0, 6).toUpperCase()}`,
-              amount: payment.amount,
-              reason: "Payment completed after the seat hold expired",
-              status: "SUCCESS",
-              completedAt: new Date(),
+              dedupeKey: `booking-confirmed:${booking.id}`,
+              bookingId: booking.id,
             },
           });
-
-          const refunded = await tx.payment.findUnique({ where: { id: payment.id }, include: paymentInclude });
-          return {
-            rspCode: "00",
-            message: "Payment received after expiration and refunded",
-            ...(refunded ? { payment: mapPayment(refunded) } : {}),
-            newlyConfirmed: false,
-          };
+          newlyConfirmed = true;
+        } else {
+          await recordRefundObligation(
+            tx,
+            payment.id,
+            "Verified payment cannot be fulfilled",
+          );
+          if (booking.status === "PENDING") {
+            await tx.booking.update({
+              where: { id: booking.id },
+              data: { status: "EXPIRED" },
+            });
+            await releaseOwnedSeats(tx, booking.id);
+            if (booking.reservationId)
+              await tx.reservation.update({
+                where: { id: booking.reservationId },
+                data: { status: "EXPIRED" },
+              });
+          }
         }
-
-        const existingTickets = await tx.ticket.count({ where: { bookingId: payment.bookingId } });
-        if (existingTickets === 0) {
-          await tx.ticket.createMany({
-            data: payment.booking.bookingSeats.map((seat, index) => ({
-              id: randomUUID(),
-              bookingId: payment.bookingId,
-              bookingSeatId: seat.id,
-              ticketCode: ticketCodeGenerator(payment.booking.bookingCode, index),
-              qrCode: `TICKET:${ticketCodeGenerator(payment.booking.bookingCode, index)}`,
-              status: "VALID",
-            })),
+      } else {
+        await tx.payment.update({
+          where: { id: payment.id },
+          data: { ...gatewayData, status: "FAILED" },
+        });
+        const unresolved = await tx.payment.count({
+          where: { bookingId: booking.id, status: "PENDING" },
+        });
+        if (booking.status === "PENDING" && !unresolved) {
+          await tx.booking.update({
+            where: { id: booking.id },
+            data: {
+              status:
+                booking.expiresAt && booking.expiresAt > new Date()
+                  ? "CANCELLED"
+                  : "EXPIRED",
+            },
           });
+          await releaseOwnedSeats(tx, booking.id);
+          if (booking.reservationId)
+            await tx.reservation.update({
+              where: { id: booking.reservationId },
+              data: { status: "RELEASED" },
+            });
         }
       }
-
-      const updated = await tx.payment.findUnique({ where: { id: payment.id }, include: paymentInclude });
-      if (!updated) return { rspCode: "01", message: "Order not found" };
-      return { rspCode: "00", message: "Confirm success", payment: mapPayment(updated), newlyConfirmed: true };
-    }, { maxWait: 10_000, timeout: 30_000 });
+      const updated = await tx.payment.findUniqueOrThrow({
+        where: { id: payment.id },
+        include: paymentInclude,
+      });
+      return {
+        rspCode: "00",
+        message: newlyConfirmed ? "Confirm success" : "Payment result recorded",
+        payment: mapPayment(updated),
+        newlyConfirmed,
+      };
+    });
   }
 }
