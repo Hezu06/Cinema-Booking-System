@@ -121,16 +121,25 @@ export interface PaymentRepository {
     ticketCodeGenerator: (bookingCode: string, index: number) => string,
   ): Promise<PaymentCallbackResult>;
   /**
-   * Concludes that a checkout was abandoned: the gateway confirmed twice that no
-   * transaction exists. Marks the payment FAILED, expires the booking and returns its
-   * seats to inventory, all under the showtime lock.
+   * Concludes that a checkout was never paid and returns its seats to inventory,
+   * marking the payment FAILED and the booking EXPIRED, all under the showtime lock.
+   *
+   * Callers supply the evidence so the audit trail stays truthful: the worker passes
+   * the gateway's confirmed "no transaction" code; an audited manual closure passes
+   * `source: "MANUAL"` because the gateway was never reachable at all.
    *
    * Guarded so it can never destroy a real payment: it only acts while the payment is
-   * still PENDING and this caller holds the reconciliation lease. If a late IPN has
-   * already confirmed the booking, the payment is no longer PENDING and nothing happens.
+   * still PENDING, holds this exact lease, and the booking is still unresolved. If a
+   * late IPN already confirmed the booking, nothing happens. If money is present, a
+   * refund obligation is recorded instead.
    */
   closeAbandonedPayment(data: {
     paymentId: string;
     leaseToken: string;
+    evidence?: {
+      source: "QUERY" | "MANUAL";
+      outcome: string;
+      responseCode?: string | undefined;
+    };
   }): Promise<{ released: boolean; releasedSeatCount: number }>;
 }

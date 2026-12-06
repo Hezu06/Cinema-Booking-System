@@ -411,22 +411,40 @@ export class PrismaPaymentRepository implements PaymentRepository {
   }
 
   /**
-   * Releases a checkout the gateway has confirmed twice was never paid
-   * (`vnp_ResponseCode = "91"`, no transaction for this reference).
+   * Releases a checkout that is known not to be paid, returning its seats.
+   *
+   * Two callers, two kinds of evidence:
+   *  - the reconciliation worker, after the gateway answered "no such transaction"
+   *    (code 91) on two consecutive passes;
+   *  - an audited manual closure, when the gateway cannot be queried at all.
+   *
+   * The `evidence` argument keeps those apart in the audit trail: recording code 91 for
+   * a manual closure would claim the gateway said something it never said.
    *
    * Safety properties, in order of importance:
-   *  1. Only runs while the payment is still PENDING, under the lease this caller took.
-   *     A late IPN that already confirmed the booking flips the status to SUCCESS, so
-   *     this becomes a no-op instead of destroying a paid ticket.
+   *  1. Only runs while the payment still holds this exact lease and is PENDING. A late
+   *     IPN that already confirmed the booking flips it to SUCCESS, so this becomes a
+   *     no-op instead of destroying a paid ticket.
    *  2. Seats are released through `releaseOwnedSeats`, which scopes the update to
    *     `ownerBookingId = this booking`, so no other booking's seats are touched.
-   *  3. A refund obligation is recorded if the payment somehow already carried money
-   *     (status SUCCESS/REFUND_PENDING), so a race can never silently swallow a charge.
+   *  3. A refund obligation is recorded if the payment somehow already carried money,
+   *     so a race can never silently swallow a charge.
    */
   async closeAbandonedPayment(data: {
     paymentId: string;
     leaseToken: string;
+    /** Defaults to the worker's gateway-confirmed closure. */
+    evidence?: {
+      source: "QUERY" | "MANUAL";
+      outcome: string;
+      responseCode?: string | undefined;
+    };
   }): Promise<{ released: boolean; releasedSeatCount: number }> {
+    const evidence = data.evidence ?? {
+      source: "QUERY" as const,
+      outcome: "ABANDONED_CONFIRMED",
+      responseCode: TRANSACTION_NOT_FOUND_RESPONSE_CODE,
+    };
     const context = await prisma.payment.findUnique({
       where: { id: data.paymentId },
       select: { booking: { select: { showtimeId: true } } },
@@ -462,7 +480,7 @@ export class PrismaPaymentRepository implements PaymentRepository {
         where: { id: payment.id },
         data: {
           status: "FAILED",
-          responseCode: TRANSACTION_NOT_FOUND_RESPONSE_CODE,
+          responseCode: evidence.responseCode ?? null,
           leaseToken: null,
           leaseUntil: null,
           nextCheckAt: null,
@@ -472,9 +490,9 @@ export class PrismaPaymentRepository implements PaymentRepository {
       await tx.paymentEvent.create({
         data: {
           paymentId: payment.id,
-          source: "QUERY",
-          outcome: "ABANDONED_CONFIRMED",
-          responseCode: TRANSACTION_NOT_FOUND_RESPONSE_CODE,
+          source: evidence.source,
+          outcome: evidence.outcome,
+          responseCode: evidence.responseCode ?? null,
         },
       });
 
