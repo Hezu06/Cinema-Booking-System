@@ -8,4 +8,6 @@ generated/
 .agents/
 docs/
 *.pdf
-docker-compose.override.yml
+docker-compose.override.yml
+# Database backups (contain real user data / password hashes)
+backups/
