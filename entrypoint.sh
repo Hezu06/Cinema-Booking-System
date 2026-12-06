@@ -1,15 +1,15 @@
 #!/bin/bash
 
-# Exit if any error occurs
-set -e
+set -eu
 
 echo "🚀 Starting Cinema Booking System..."
 
 # ===== DATABASE MIGRATION =====
 echo "📊 Running Prisma migrations..."
-npx prisma migrate deploy || {
-	echo "⚠️  Migration failed, attempting to create database..."
-	npx prisma db push --skip-generate || true
+./node_modules/.bin/prisma migrate deploy || {
+	status=$?
+	echo "Prisma migration failed (exit ${status}). Application startup aborted." >&2
+	exit "$status"
 }
 
 # ===== START APPLICATION =====
