@@ -7,7 +7,6 @@ export const paymentPaths = {
       security: bearer,
       summary: "Tạo URL thanh toán VNPAY Sandbox",
       description: "Số tiền được lấy từ Booking phía server; frontend không được tự gửi số tiền.",
-      parameters: [{ name: "Idempotency-Key", in: "header", required: true, schema: { type: "string", minLength: 8, maxLength: 100, pattern: "^[A-Za-z0-9_-]+$" } }],
       requestBody: {
         required: true,
         content: {

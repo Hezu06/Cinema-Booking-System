@@ -96,7 +96,7 @@ export class BookingController {
 
     return response.status(200).json({
       success: true,
-      message: "Booking cancelled, owned seats released and any required refund recorded as pending",
+      message: "Booking cancelled, seats released and refund simulated successfully",
       data: booking,
     });
   });

@@ -63,10 +63,9 @@ export class BookingService {
 
   async releaseSeats(
     userId: string,
-    data: { reservationId: string; showtimeId: string; showtimeSeatIds?: string[] | undefined },
+    data: { showtimeId: string; showtimeSeatIds?: string[] | undefined },
   ): Promise<{ releasedCount: number }> {
     const releaseData: ReleaseSeatsData = {
-      reservationId: data.reservationId,
       userId,
       showtimeId: data.showtimeId,
       showtimeSeatIds: data.showtimeSeatIds,
@@ -78,7 +77,7 @@ export class BookingService {
 
   async createBooking(
     userId: string,
-    data: { reservationId: string; showtimeId: string; showtimeSeatIds: string[] },
+    data: { showtimeId: string; showtimeSeatIds: string[] },
   ): Promise<BookingDetail> {
     const seatIds = data.showtimeSeatIds;
 
@@ -96,7 +95,6 @@ export class BookingService {
     const bookingCode = generateBookingCode();
 
     const createData: CreateBookingData = {
-      reservationId: data.reservationId,
       userId,
       showtimeId: data.showtimeId,
       showtimeSeatIds: seatIds,
