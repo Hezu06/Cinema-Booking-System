@@ -207,9 +207,10 @@ export class VnpayGateway implements PaymentGateway {
         config.breakerRollingWindowMs ?? process.env.VNPAY_BREAKER_ROLLING_WINDOW_MS,
         10_000,
       ),
-      // R1 keeps the breaker code path disabled so timeout + retry can be
-      // evaluated independently. R2 enables the feature flag.
-      enabled: false,
+      enabled: booleanValue(
+        config.breakerEnabled ?? process.env.VNPAY_BREAKER_ENABLED,
+        true,
+      ),
     });
   }
 
