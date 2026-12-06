@@ -35,6 +35,17 @@ export const CheckoutPage: React.FC = () => {
   /** The SePay payment awaiting a bank transfer, if that is the chosen route. */
   const [virtualPayment, setVirtualPayment] = useState<Payment | null>(null);
   const [checkingStatus, setCheckingStatus] = useState(false);
+  /**
+   * Which routes the server will accept, fetched once on mount.
+   *
+   * Starts as both so the panel is usable immediately; the response narrows it. If the
+   * lookup fails the defaults stand, because a network blip should not hide a working
+   * payment method.
+   */
+  const [availableChannels, setAvailableChannels] = useState<{
+    sepay: boolean;
+    vnpay: boolean;
+  } | null>(null);
   const actionRunning = useRef(false);
   const knownBookingId = useRef<string | null>(null);
   const requestVersion = useRef(0);
@@ -43,6 +54,30 @@ export const CheckoutPage: React.FC = () => {
   const isExpired = !status.pendingPayment && !!bookingDraft &&
     Date.parse(bookingDraft.holdExpiresAt || '') <= Date.now();
   const canPay = !restoring && !isSubmitting && remainingSeconds > 0 && status.canPay;
+
+  // Ask the server which routes it currently offers. One request per visit, not polled.
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getPaymentChannels()
+      .then((response) => {
+        if (cancelled || !response.success || !response.data) return;
+        setAvailableChannels(response.data);
+        /**
+         * Do not leave the customer on a route the server will refuse. Switching only
+         * happens when the current choice is unavailable, so a deliberate selection is never
+         * overridden.
+         */
+        if (!response.data.vnpay) setChannel('SEPAY');
+        else if (!response.data.sepay) setChannel('VNPAY');
+      })
+      .catch(() => {
+        /* Keep the permissive default rather than hiding a working provider. */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (authLoading) return;
@@ -605,6 +640,7 @@ export const CheckoutPage: React.FC = () => {
                   channel={channel}
                   onChange={setChannel}
                   disabled={isSubmitting || status.pendingPayment}
+                  available={availableChannels}
                 />
 
                 {/* Instructions adapt to the chosen route. */}

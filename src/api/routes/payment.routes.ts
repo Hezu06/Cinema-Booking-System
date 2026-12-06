@@ -10,6 +10,10 @@ import {
 
 const paymentRouter = express.Router();
 
+// Which routes are offered. Public and cheap, so the checkout screen does not render a
+// choice that the server would refuse.
+paymentRouter.get("/channels", container.paymentController.paymentChannels);
+
 // VNPAY calls these endpoints without JWT; authenticity is verified by HMAC-SHA512.
 paymentRouter.get("/vnpay/ipn", container.paymentController.vnpayIpn);
 paymentRouter.get("/vnpay/return", container.paymentController.vnpayReturn);

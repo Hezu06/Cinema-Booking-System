@@ -83,6 +83,15 @@ export type PaymentQueryResult =
     };
 export interface PaymentGateway {
   isConfigured(): boolean;
+  /**
+   * Whether this provider may be used for *new* checkouts.
+   *
+   * Separate from `isConfigured` on purpose: a provider can be correctly configured but
+   * administratively switched off (an incident, or a provider whose sandbox is unusable).
+   * Its callbacks must keep being processed either while it is off — a payment already
+   * made has to complete — so this only gates checkout creation.
+   */
+  isEnabled(): boolean;
   createPaymentUrl(data: PaymentGatewayRequest): string;
   verifyCallback(params: Record<string, string>): boolean;
   // Optional for compatibility with Chang's older test doubles. A missing query

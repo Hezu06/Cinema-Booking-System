@@ -133,9 +133,20 @@ function positiveInteger(value: number | string | undefined, fallback: number): 
   return Math.max(1, Math.floor(positiveNumber(value, fallback)));
 }
 
+/**
+ * Reads a boolean flag from config or environment.
+ *
+ * Accepts the spellings operations actually write in env files (`0`, `false`, `no`, `off`),
+ * because a flag that silently stays on when someone writes `VNPAY_ENABLED=0` is worse than
+ * having no flag at all — the operator believes they disabled it.
+ */
 function booleanValue(value: boolean | string | undefined, fallback: boolean): boolean {
   if (typeof value === "boolean") return value;
-  if (typeof value === "string") return value.toLowerCase() !== "false";
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "") return fallback;
+    return !["0", "false", "no", "off"].includes(normalized);
+  }
   return fallback;
 }
 
@@ -224,6 +235,17 @@ export class VnpayGateway implements PaymentGateway {
 
   isConfigured(): boolean {
     return Boolean(this.tmnCode && this.hashSecret && this.returnUrl);
+  }
+
+  /**
+   * Administrative off-switch, independent of configuration.
+   *
+   * Defaults to enabled so nothing changes unless someone asks. While off, no new checkout
+   * is created but existing IPN callbacks are still verified and applied — a payment made
+   * before the switch-off must still be able to complete.
+   */
+  isEnabled(): boolean {
+    return booleanValue(process.env.VNPAY_ENABLED, true);
   }
 
   createPaymentUrl(data: PaymentGatewayRequest): string {

@@ -44,6 +44,18 @@ export class PaymentService {
   ): Promise<{ payment: PaymentView; paymentUrl: string }> {
     if (!idempotencyKey || !/^[A-Za-z0-9_-]{8,100}$/.test(idempotencyKey))
       throw new BadRequestError("Cần Idempotency-Key từ 8 đến 100 ký tự");
+    /**
+     * The route can be switched off without being removed.
+     *
+     * VNPAY stays fully implemented (the IPN endpoint still accepts confirmed payments, and
+     * existing bookings keep their history), but no *new* checkout may be opened while the
+     * provider is unsound. Refusing here — rather than hiding the button only — means an old
+     * client cannot create a payment route the current build does not service.
+     */
+    if (!this.paymentGateway.isEnabled())
+      throw new ServiceUnavailableError(
+        "Thanh toán VNPAY tạm thời không khả dụng. Vui lòng chọn chuyển khoản.",
+      );
     if (!this.paymentGateway.isConfigured())
       throw new ServiceUnavailableError("VNPAY chưa được cấu hình");
     return this.paymentRepository.createOrReuseCheckout(
@@ -73,6 +85,28 @@ export class PaymentService {
    * A provider failure (not configured, network, 5xx) is surfaced as a service error so
    * the customer is told to retry, instead of being shown a blank payment page.
    */
+  /**
+   * Which payment routes are currently offered.
+   *
+   * The checkout screen needs this to avoid presenting an option that will be refused: an
+   * operator can switch a provider off, and a customer must not be able to select it and
+   * then hit a 503. A route counts as available only when it is enabled *and* configured —
+   * the first is a decision, the second is whether the credentials are present.
+   */
+  getAvailableChannels(): { sepay: boolean; vnpay: boolean } {
+    const usable = (gateway: { isEnabled(): boolean; isConfigured(): boolean }) => {
+      try {
+        return gateway.isEnabled() && gateway.isConfigured();
+      } catch {
+        return false;
+      }
+    };
+    return {
+      sepay: usable(this.sepayGateway),
+      vnpay: usable(this.paymentGateway),
+    };
+  }
+
   async createSepayVirtualAccount(
     userId: string,
     bookingId: string,
@@ -80,6 +114,10 @@ export class PaymentService {
   ): Promise<{ payment: PaymentView }> {
     if (!idempotencyKey || !/^[A-Za-z0-9_-]{8,100}$/.test(idempotencyKey))
       throw new BadRequestError("Cần Idempotency-Key từ 8 đến 100 ký tự");
+    if (!this.sepayGateway.isEnabled())
+      throw new ServiceUnavailableError(
+        "Thanh toán chuyển khoản tạm thời không khả dụng. Vui lòng thử lại sau.",
+      );
     if (!this.sepayGateway.isConfigured())
       throw new ServiceUnavailableError("SePay chưa được cấu hình");
 

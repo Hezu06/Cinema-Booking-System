@@ -177,6 +177,9 @@ export const api = {
    * The key is provider-scoped so switching between VNPAY and SePay on the same booking
    * does not reuse a VNPAY idempotency record and fail the conflict check.
    */
+  /** Which payment routes the server currently offers. Public and cheap. */
+  getPaymentChannels: () =>
+    request<{ sepay: boolean; vnpay: boolean }>('/payments/channels'),
   createSepayPayment: (bookingId: string) =>
     request<{ payment: Payment }>('/payments/sepay/create', {
       method: 'POST',

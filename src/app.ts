@@ -10,6 +10,7 @@ import seatRouter from "./api/routes/seat.routes.js";
 import showtimeRouter from "./api/routes/showtime.routes.js";
 import bookingRouter from "./api/routes/booking.routes.js";
 import paymentRouter from "./api/routes/payment.routes.js";
+import adminRouter from "./api/routes/admin.routes.js";
 
 import { setupSwagger } from "./config/swagger/index.js";
 import { notFoundHandler } from "./api/middlewares/not-found.middleware.js";
@@ -85,6 +86,7 @@ app.use("/api/seats", seatRouter);
 app.use("/api/showtimes", showtimeRouter);
 app.use("/api/bookings", bookingRouter);
 app.use("/api/payments", paymentRouter);
+app.use("/api/admin", adminRouter);
 
 // Fallback: 404 for unmatched routes
 app.use(notFoundHandler);

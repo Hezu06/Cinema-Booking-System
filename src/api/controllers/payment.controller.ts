@@ -126,4 +126,12 @@ export class PaymentController {
       data: result,
     });
   });
+  /** Which payment routes the checkout screen should offer. Public: it leaks no secrets. */
+  paymentChannels = asyncHandler(async (_request: Request, response: Response) => {
+    return response.status(200).json({
+      success: true,
+      message: "Available payment channels",
+      data: this.paymentService.getAvailableChannels(),
+    });
+  });
 }

@@ -24,6 +24,12 @@ import type {
   PaymentQueryResult,
   ProcessPaymentCallbackData,
 } from "../../business/interfaces/payment.interface.js";
+import {
+  CircuitBreaker,
+  CircuitBreakerError,
+  CircuitBreakerTimeoutError,
+} from "../resilience/circuit-breaker.js";
+import { executeWithRetry } from "../resilience/retry.js";
 
 /** SePay rejects order_code longer than this. */
 export const SEPAY_ORDER_CODE_MAX_LENGTH = 15;
@@ -43,6 +49,17 @@ export interface SepayConfig {
   merchantId?: string | undefined;
   secretKey?: string | undefined;
   timeoutMs?: number | undefined;
+  /** Retry budget for the REST calls; the webhook path never retries (it would duplicate). */
+  queryMaxAttempts?: number | undefined;
+  queryRetryBaseMs?: number | undefined;
+  queryRetryMaxMs?: number | undefined;
+  queryTotalDeadlineMs?: number | undefined;
+  breakerEnabled?: boolean | undefined;
+  breakerTimeoutMs?: number | undefined;
+  breakerErrorThresholdPercentage?: number | undefined;
+  breakerResetTimeoutMs?: number | undefined;
+  breakerVolumeThreshold?: number | undefined;
+  breakerRollingWindowMs?: number | undefined;
 }
 
 /** Shape returned by POST /v2/bank-accounts/{ba}/orders. */
@@ -96,6 +113,35 @@ function asNumber(value: unknown): number | undefined {
   return undefined;
 }
 
+/** Positive numeric config, falling back when unset or nonsense. */
+function positive(value: number | string | undefined, fallback: number): number {
+  const parsed = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+/** Accepts the spellings env files actually use for a boolean flag. */
+function flagValue(value: boolean | string | undefined, fallback: boolean): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "") return fallback;
+    return !["0", "false", "no", "off"].includes(normalized);
+  }
+  return fallback;
+}
+
+/**
+ * Whether a failed lookup is worth repeating.
+ *
+ * Only transient failures: a meltdown on their side (429/5xx), a timeout, or a connection
+ * error. A 401 means our credentials are wrong — repeating it just burns attempts — and a
+ * successful answer is never retried, whatever it says.
+ */
+function isRetryableFailure(result: { status: number } | { networkError: string }): boolean {
+  if ("networkError" in result) return true;
+  return result.status === 429 || result.status >= 500;
+}
+
 /**
  * Separates "the provider says this was never paid" from "we could not find out".
  *
@@ -121,6 +167,20 @@ export class SepayGateway implements PaymentGateway {
   private readonly merchantId: string;
   private readonly secretKey: string;
   private readonly timeoutMs: number;
+  private readonly queryMaxAttempts: number;
+  private readonly queryRetryBaseMs: number;
+  private readonly queryRetryMaxMs: number;
+  private readonly queryTotalDeadlineMs: number;
+  /**
+   * Guards the REST lookups, not the webhook.
+   *
+   * A webhook is pushed to us once and must be processed exactly as delivered, so retrying
+   * it would risk duplicate confirmations. Outbound lookups are the opposite: they are safe
+   * to repeat, and when SePay is degraded, hammering it makes the incident worse. One breaker
+   * covers both the checkout and the lookup because they hit the same host — when SePay is
+   * down, opening a virtual account fails too.
+   */
+  readonly breaker: CircuitBreaker<[string], unknown>;
 
   constructor(config: SepayConfig = {}) {
     // `API_ACCESS_KEY` is the name already present in this project's environment; the
@@ -150,6 +210,44 @@ export class SepayGateway implements PaymentGateway {
     this.secretKey =
       config.secretKey ?? process.env.SEPAY_SECRET_KEY ?? process.env.SECRET_KEY ?? "";
     this.timeoutMs = config.timeoutMs ?? 15_000;
+    this.queryMaxAttempts = positive(
+      config.queryMaxAttempts ?? process.env.SEPAY_QUERY_MAX_ATTEMPTS,
+      3,
+    );
+    this.queryRetryBaseMs = positive(
+      config.queryRetryBaseMs ?? process.env.SEPAY_QUERY_RETRY_BASE_MS,
+      200,
+    );
+    this.queryRetryMaxMs = positive(
+      config.queryRetryMaxMs ?? process.env.SEPAY_QUERY_RETRY_MAX_MS,
+      1_000,
+    );
+    this.queryTotalDeadlineMs = positive(
+      config.queryTotalDeadlineMs ?? process.env.SEPAY_QUERY_TOTAL_DEADLINE_MS,
+      8_000,
+    );
+    this.breaker = new CircuitBreaker<[string], unknown>({
+      name: "SepayApiGateway",
+      timeoutMs: positive(config.breakerTimeoutMs ?? process.env.SEPAY_BREAKER_TIMEOUT_MS, 10_000),
+      errorThresholdPercentage: positive(
+        config.breakerErrorThresholdPercentage ??
+          process.env.SEPAY_BREAKER_ERROR_THRESHOLD,
+        50,
+      ),
+      resetTimeoutMs: positive(
+        config.breakerResetTimeoutMs ?? process.env.SEPAY_BREAKER_RESET_TIMEOUT_MS,
+        10_000,
+      ),
+      volumeThreshold: positive(
+        config.breakerVolumeThreshold ?? process.env.SEPAY_BREAKER_VOLUME_THRESHOLD,
+        5,
+      ),
+      rollingWindowMs: positive(
+        config.breakerRollingWindowMs ?? process.env.SEPAY_BREAKER_ROLLING_WINDOW_MS,
+        10_000,
+      ),
+      enabled: flagValue(config.breakerEnabled ?? process.env.SEPAY_BREAKER_ENABLED, true),
+    });
   }
 
   /**
@@ -159,6 +257,17 @@ export class SepayGateway implements PaymentGateway {
    */
   isConfigured(): boolean {
     return Boolean(this.accessKey && this.bankAccountId);
+  }
+
+  /**
+   * SePay is the enabled route by default; the switch exists so it can be turned off
+   * symmetrically without touching code. Webhooks keep working while off, for the same
+   * reason as VNPAY: a transfer already made has to be able to complete.
+   */
+  isEnabled(): boolean {
+    const raw = process.env.SEPAY_ENABLED?.trim().toLowerCase();
+    if (raw === undefined || raw === "") return true;
+    return !["0", "false", "no", "off"].includes(raw);
   }
 
   /** VNPAY's redirect URL has no VA equivalent; callers must use createVirtualAccount. */
@@ -228,6 +337,42 @@ export class SepayGateway implements PaymentGateway {
     if (this.terminalId) body["tid"] = this.terminalId;
 
     try {
+      /**
+       * Retried inside the breaker for the same reason as the lookup: a transient 429 or
+       * 5xx when opening the account should not fail the customer's checkout. The same
+       * order code is reused across attempts, so a retry cannot create two accounts for one
+       * order — SePay rejects a duplicate code.
+       */
+      return (await this.breaker.execute(
+        () =>
+          executeWithRetry(() => this.createVirtualAccountOnce(url, body, input), {
+            maxAttempts: this.queryMaxAttempts,
+            baseDelayMs: this.queryRetryBaseMs,
+            maxDelayMs: this.queryRetryMaxMs,
+            totalDeadlineMs: this.queryTotalDeadlineMs,
+            shouldRetry: (result) =>
+              !result.ok &&
+              (result.reason === "TIMEOUT" ||
+                result.reason === "NETWORK_ERROR" ||
+                /^HTTP_(429|5\d\d)$/.test(result.reason)),
+          }),
+        "createVirtualAccount",
+      )) as { ok: true; account: SepayVirtualAccount } | { ok: false; reason: string };
+    } catch (error) {
+      if (error instanceof CircuitBreakerError)
+        return { ok: false, reason: "CIRCUIT_OPEN" };
+      if (error instanceof CircuitBreakerTimeoutError)
+        return { ok: false, reason: "CIRCUIT_TIMEOUT" };
+      return { ok: false, reason: "NETWORK_ERROR" };
+    }
+  }
+
+  private async createVirtualAccountOnce(
+    url: string,
+    body: Record<string, unknown>,
+    input: { orderCode: string; amount: number },
+  ): Promise<{ ok: true; account: SepayVirtualAccount } | { ok: false; reason: string }> {
+    try {
       const response = await fetch(url, {
         method: "POST",
         headers: {
@@ -278,6 +423,42 @@ export class SepayGateway implements PaymentGateway {
   async queryPayment(data: PaymentQueryRequest): Promise<PaymentQueryResult> {
     if (!this.isConfigured()) return unknownWith("SEPAY_NOT_CONFIGURED", "SePay is not configured", false);
 
+    /**
+     * Wrapped in the breaker and retried on transient failures only.
+     *
+     * A 429 or 5xx from SePay is worth repeating; a 401 is not, because our credentials will
+     * still be wrong on the next attempt. When SePay is genuinely down, the breaker opens and
+     * the reconciliation worker stops calling it — querying a failing dependency from a
+     * polling loop is how an outage turns into a self-inflicted one.
+     */
+    try {
+      return (await this.breaker.execute(
+        () =>
+          executeWithRetry(() => this.queryPaymentOnce(data), {
+            maxAttempts: this.queryMaxAttempts,
+            baseDelayMs: this.queryRetryBaseMs,
+            maxDelayMs: this.queryRetryMaxMs,
+            totalDeadlineMs: this.queryTotalDeadlineMs,
+            shouldRetry: (result) =>
+              result.outcome === "UNKNOWN" &&
+              result.errorCode === "SEPAY_HTTP_ERROR" &&
+              (result.responseCode === "429" ||
+                Number(result.responseCode) >= 500),
+          }),
+        "queryPayment",
+      )) as PaymentQueryResult;
+    } catch (error) {
+      if (error instanceof CircuitBreakerError)
+        return unknownWith("SEPAY_NETWORK_ERROR", `Circuit open: ${error.message}`, true);
+      if (error instanceof CircuitBreakerTimeoutError)
+        return unknownWith("SEPAY_TIMEOUT", `Circuit timeout: ${error.message}`, true);
+      const code =
+        error instanceof Error && error.name === "TimeoutError" ? "TIMEOUT" : "NETWORK_ERROR";
+      return unknownWith(`SEPAY_${code}`, "SePay order lookup failed", true);
+    }
+  }
+
+  private async queryPaymentOnce(data: PaymentQueryRequest): Promise<PaymentQueryResult> {
     const url = `${this.apiBaseUrl}/bank-accounts/${encodeURIComponent(
       this.bankAccountId,
     )}/orders?per_page=100&created_at_sort=desc`;

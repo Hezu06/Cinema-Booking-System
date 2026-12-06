@@ -8,6 +8,14 @@ interface PaymentMethodSelectorProps {
   channel: PaymentChannel;
   onChange: (channel: PaymentChannel) => void;
   disabled?: boolean;
+  /**
+   * Which routes the server will actually accept, from GET /payments/channels.
+   *
+   * Defaults to both so the panel renders before the lookup resolves. An operator can switch
+   * a provider off server-side, and offering a choice that answers 503 is worse than not
+   * offering it at all.
+   */
+  available?: { sepay: boolean; vnpay: boolean } | null;
 }
 
 /**
@@ -22,6 +30,7 @@ export const PaymentMethodSelector: React.FC<PaymentMethodSelectorProps> = ({
   channel,
   onChange,
   disabled,
+  available,
 }) => {
   const options: Array<{
     id: PaymentChannel;
@@ -59,9 +68,15 @@ export const PaymentMethodSelector: React.FC<PaymentMethodSelectorProps> = ({
     },
   ];
 
+  // Hide routes the server has switched off. A single remaining option still renders: the
+  // customer should see what they are using, not face an empty panel.
+  const visible = options.filter((option) =>
+    option.id === 'SEPAY' ? available?.sepay !== false : available?.vnpay !== false,
+  );
+
   return (
     <div className="space-y-3">
-      {options.map((option) => {
+      {visible.map((option) => {
         const selected = channel === option.id;
         return (
           <button
