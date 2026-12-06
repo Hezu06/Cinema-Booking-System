@@ -745,7 +745,17 @@ export const SeatSelectionPage: React.FC = () => {
               </button>
 
               <button
-                onClick={() => navigate(-1)}
+                /**
+                 * Go to the showtime list explicitly rather than history.back().
+                 *
+                 * `-1` returns wherever the customer came from, which after a checkout round
+                 * trip is often the checkout page itself (now stale) or somewhere outside the
+                 * booking flow. A fixed destination makes the label true.
+                 */
+                onClick={() => {
+                  const movieId = showtime?.movie?.id;
+                  navigate(movieId ? `/movies/${movieId}/showtimes` : '/');
+                }}
                 className="w-full py-3 rounded-xl border border-[#2E2E3E] text-xs font-semibold text-gray-300 hover:text-white hover:bg-[#1A1A26] transition"
               >
                 Quay lại chọn suất chiếu

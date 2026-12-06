@@ -12,6 +12,7 @@ import { SeatSelectionPage } from './pages/SeatSelectionPage';
 import { CheckoutPage } from './pages/CheckoutPage';
 import { TicketSuccessPage } from './pages/TicketSuccessPage';
 import { ProfilePage } from './pages/ProfilePage';
+import { MyBookingsPage } from './pages/MyBookingsPage';
 import { PaymentResultPage } from './pages/PaymentResultPage';
 import { AdminRoute } from './components/auth/AdminRoute';
 import { AdminPage } from './pages/AdminPage';
@@ -51,7 +52,14 @@ export function App() {
 
               {/* User Profile & My Tickets */}
               <Route path="/profile" element={<ProfilePage />} />
-              <Route path="/my-bookings" element={<ProfilePage />} />
+              {/**
+                * A dedicated page, not ProfilePage.
+                *
+                * ProfilePage splits bookings into "confirmed and upcoming" and "cancelled or
+                * past", so a PENDING order falls through both filters and is invisible. That
+                * is exactly the order a customer needs to find after an interrupted payment.
+                */}
+              <Route path="/my-bookings" element={<MyBookingsPage />} />
 
               {/* Admin Portal (Protected by AdminRoute) */}
               <Route

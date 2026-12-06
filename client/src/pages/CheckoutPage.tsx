@@ -97,6 +97,24 @@ export const CheckoutPage: React.FC = () => {
         setActiveBooking(checkout.booking);
         setBookingDraft(checkout.draft);
         saveCheckoutDraft(checkout.draft);
+
+        /**
+         * Rebuild the transfer panel from the server, not from local state.
+         *
+         * `virtualPayment` was only ever set when a payment was created in this tab, so
+         * returning to the page (reload, back button, or "continue payment" from the booking
+         * list) showed "đang chờ" with no account details — the virtual account lives in the
+         * database and the checkout response already carries it. Seeding from the response
+         * makes the panel appear whenever a transfer is genuinely pending.
+         */
+        const pendingSePay = checkout.booking?.payments?.find(
+          (payment) => payment.status === 'PENDING' && payment.method === 'SEPAY',
+        );
+        if (pendingSePay) {
+          setChannel('SEPAY');
+          setVirtualPayment(pendingSePay as unknown as Payment);
+        }
+
         setRestoring(false);
       } catch (err) {
         if (!disposed && version === requestVersion.current) {
