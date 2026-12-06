@@ -1,9 +1,8 @@
 export const bookingSchemas = {
   BookingInput: {
     type: "object",
-    required: ["reservationId", "showtimeId", "showtimeSeatIds"],
+    required: ["showtimeId", "showtimeSeatIds"],
     properties: {
-      reservationId: { type: "string", format: "uuid", description: "ID returned by POST /api/bookings/hold" },
       showtimeId: {
         type: "string",
         format: "uuid",

@@ -8,7 +8,7 @@ export const PaymentResultPage: React.FC = () => {
   const [params] = useSearchParams();
   const bookingId = params.get('bookingId') || sessionStorage.getItem('ticketor_pending_booking_id');
   const signatureValid = params.get('valid') !== 'false';
-  const txnRef = params.get('txnRef');
+  const returnCode = params.get('responseCode');
   const [booking, setBooking] = useState<BookingDetail | null>(null);
   const [payment, setPayment] = useState<Payment | null>(null);
   const [checking, setChecking] = useState(true);
@@ -28,9 +28,9 @@ export const PaymentResultPage: React.FC = () => {
           api.getBookingPayments(bookingId),
         ]);
         if (bookingRes.success && bookingRes.data) setBooking(bookingRes.data as BookingDetail);
-        const latest = (txnRef ? paymentRes.data?.find((attempt) => attempt.txnRef === txnRef) : paymentRes.data?.[0]) ?? null;
+        const latest = paymentRes.data?.[0] ?? null;
         setPayment(latest);
-        const done = !!bookingRes.data && (bookingRes.data.status !== 'PENDING' || (!!latest && latest.status !== 'PENDING'));
+        const done = bookingRes.data?.status !== 'PENDING' || (latest && latest.status !== 'PENDING');
         if (!done && attempts < 15) timer = setTimeout(check, 2000);
         else setChecking(false);
       } catch {
@@ -40,11 +40,11 @@ export const PaymentResultPage: React.FC = () => {
     };
     void check();
     return () => { if (timer) clearTimeout(timer); };
-  }, [bookingId, signatureValid, txnRef]);
+  }, [bookingId, signatureValid]);
 
   const success = booking?.status === 'CONFIRMED' && payment?.status === 'SUCCESS';
   const failed = !signatureValid
-
+    || (returnCode !== null && returnCode !== '00')
     || payment?.status === 'FAILED'
     || payment?.status === 'EXPIRED'
     || booking?.status === 'EXPIRED'

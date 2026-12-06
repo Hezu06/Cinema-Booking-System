@@ -33,7 +33,7 @@ export const CheckoutPage: React.FC = () => {
       }
     }
 
-    if (draft?.reservationId) {
+    if (draft) {
       setBookingDraft(draft);
       const storedPendingId = draft.pendingBookingId
         || sessionStorage.getItem('ticketor_pending_booking_id');
@@ -153,7 +153,6 @@ export const CheckoutPage: React.FC = () => {
       if (!bookingId) {
         const seatIds = selectedSeats.map((s: any) => s.id);
         const res = await api.createBooking({
-          reservationId: bookingDraft.reservationId,
           showtimeId: showtime.id,
           showtimeSeatIds: seatIds,
         });

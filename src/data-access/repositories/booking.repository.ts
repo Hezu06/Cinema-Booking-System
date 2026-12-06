@@ -1,4 +1,5 @@
 import { ConflictError, NotFoundError } from "../../shared/errors/index.js";
+import { randomUUID } from "node:crypto";
 import { prisma } from "../prisma/client.js";
 import type {
   BookingFilters,
@@ -13,7 +14,7 @@ import type {
   BookingStatus,
   TicketStatus,
 } from "../../business/models/booking.model.js";
-import { expireStaleBookings, expireInShowtime } from "./booking-expiration.js";
+import { expireStaleBookings } from "./booking-expiration.js";
 
 const bookingInclude = {
   user: {
@@ -52,11 +53,7 @@ const bookingInclude = {
 } as const;
 
 type RawBooking = NonNullable<
-  Awaited<
-    ReturnType<
-      typeof prisma.booking.findFirst<{ include: typeof bookingInclude }>
-    >
-  >
+  Awaited<ReturnType<typeof prisma.booking.findFirst<{ include: typeof bookingInclude }>>>
 >;
 
 function mapBookingDetail(raw: RawBooking): BookingDetail {
@@ -68,7 +65,6 @@ function mapBookingDetail(raw: RawBooking): BookingDetail {
     totalAmount: Number(raw.totalAmount),
     status: raw.status as BookingStatus,
     expiresAt: raw.expiresAt,
-    reservationId: raw.reservationId,
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
     user: raw.user,
@@ -158,241 +154,320 @@ function mapBookingDetail(raw: RawBooking): BookingDetail {
   };
 }
 
-import {
-  withShowtimeLock,
-  releaseOwnedSeats,
-  recordRefundObligation,
-} from "./booking-transaction.js";
-import type { BookingTransaction } from "./booking-transaction.js";
-
-async function resolveSeats(
-  tx: BookingTransaction,
-  showtimeId: string,
-  ids: string[],
-) {
-  const seats = await tx.showtimeSeat.findMany({
-    where: { showtimeId, OR: [{ id: { in: ids } }, { seatId: { in: ids } }] },
-    include: { seat: true },
-  });
-  if (
-    !ids.length ||
-    ids.length > 8 ||
-    new Set(ids).size !== ids.length ||
-    seats.length !== ids.length ||
-    seats.some((s) => !s.seat.active)
-  ) {
-    throw new ConflictError("Danh sách ghế không hợp lệ");
-  }
-  return seats;
-}
-
 export class PrismaBookingRepository implements BookingRepository {
-  async holdSeats(
-    data: HoldSeatsData,
-    expiresAt: Date,
-  ): Promise<HoldSeatsResult> {
-    return withShowtimeLock(data.showtimeId, async (tx) => {
-      const showtime = await tx.showtime.findUnique({
-        where: { id: data.showtimeId },
-      });
-      if (!showtime) throw new NotFoundError("Suất chiếu không tồn tại");
-      if (showtime.status !== "SCHEDULED" || showtime.startTime <= new Date())
-        throw new ConflictError("Suất chiếu không mở đặt vé");
-      await expireInShowtime(tx, data.showtimeId);
-      const seats = await resolveSeats(
-        tx,
-        data.showtimeId,
-        data.showtimeSeatIds,
-      );
-      const previous = await tx.reservation.findMany({
-        where: {
-          userId: data.userId,
-          showtimeId: data.showtimeId,
-          status: "ACTIVE",
-        },
-        include: { booking: true },
-      });
-      // A checkout owns an immutable seat set. Returning to selection must cancel
-      // that booking explicitly before another hold can replace it.
-      if (previous.some((r) => r.booking?.status === "PENDING"))
-        throw new ConflictError("Hãy hủy đơn đang chờ trước khi chọn lại ghế");
-      if (
-        seats.some(
-          (s) =>
-            s.status !== "AVAILABLE" &&
-            !(
-              s.status === "HELD" &&
-              s.heldByUserId === data.userId &&
-              !s.ownerBookingId
-            ),
-        )
-      ) {
-        throw new ConflictError("Ghế đang được giữ hoặc đã được đặt");
-      }
-      const previousIds = previous.map((r) => r.id);
-      await tx.showtimeSeat.updateMany({
-        where: {
-          reservationId: { in: previousIds },
-          status: "HELD",
-          ownerBookingId: null,
-        },
-        data: {
-          status: "AVAILABLE",
-          reservationId: null,
-          heldByUserId: null,
-          holdExpiresAt: null,
-        },
-      });
-      await tx.reservation.updateMany({
-        where: { id: { in: previousIds } },
-        data: { status: "RELEASED" },
-      });
-      const startBy = new Date(
-        Math.min(expiresAt.getTime(), showtime.startTime.getTime()),
-      );
-      const reservation = await tx.reservation.create({
-        data: { userId: data.userId, showtimeId: data.showtimeId, startBy },
-      });
-      const updated = await tx.showtimeSeat.updateMany({
-        where: { id: { in: seats.map((s) => s.id) }, status: "AVAILABLE" },
-        data: {
-          status: "HELD",
-          reservationId: reservation.id,
-          heldByUserId: data.userId,
-          holdExpiresAt: startBy,
-        },
-      });
-      if (updated.count !== seats.length)
-        throw new ConflictError("Ghế vừa được giữ bởi khách khác");
-      return {
-        reservationId: reservation.id,
-        showtimeId: data.showtimeId,
-        heldSeatIds: seats.map((s) => s.id),
-        holdExpiresAt: startBy,
-        expiresInSeconds: Math.max(
-          0,
-          Math.floor((startBy.getTime() - Date.now()) / 1000),
-        ),
-      };
-    });
-  }
-
   async createWithSeats(
     data: CreateBookingData,
     bookingCode: string,
   ): Promise<BookingDetail> {
-    const raw = await withShowtimeLock(data.showtimeId, async (tx) => {
-      const reservation = await tx.reservation.findUnique({
-        where: { id: data.reservationId },
-        include: { booking: { include: bookingInclude } },
-      });
-      if (
-        !reservation ||
-        reservation.userId !== data.userId ||
-        reservation.showtimeId !== data.showtimeId
-      )
-        throw new ConflictError("Lượt giữ ghế không hợp lệ");
-      const seats = await resolveSeats(
-        tx,
-        data.showtimeId,
-        data.showtimeSeatIds,
-      );
-      if (reservation.booking) {
-        const existing = reservation.booking;
-        const same =
-          existing.bookingSeats.length === seats.length &&
-          existing.bookingSeats.every((s) =>
-            seats.some((x) => x.id === s.showtimeSeatId),
-          );
-        if (!same)
-          throw new ConflictError("Lượt giữ ghế đã gắn với một đơn khác");
-        return existing;
-      }
-      const now = new Date();
-      const showtime = await tx.showtime.findUniqueOrThrow({
-        where: { id: data.showtimeId },
-      });
-      if (
-        showtime.status !== "SCHEDULED" ||
-        showtime.startTime <= now ||
-        reservation.status !== "ACTIVE" ||
-        reservation.startBy <= now ||
-        seats.some(
-          (s) => s.status !== "HELD" || s.reservationId !== reservation.id,
-        )
-      )
-        throw new ConflictError(
-          "Thời gian giữ ghế đã hết hoặc ghế không còn thuộc lượt giữ này",
-        );
-      const booking = await tx.booking.create({
-        data: {
-          userId: data.userId,
-          showtimeId: data.showtimeId,
-          reservationId: reservation.id,
-          bookingCode,
-          totalAmount: seats.reduce((sum, s) => sum + Number(s.price), 0),
-          expiresAt: reservation.startBy,
-          bookingSeats: {
-            create: seats.map((s) => ({
-              showtimeSeatId: s.id,
-              price: s.price,
-            })),
+    const raw = await prisma.$transaction(
+      async (tx) => {
+        // 1. Verify showtime exists and is SCHEDULED
+        const showtime = await tx.showtime.findUnique({
+          where: { id: data.showtimeId },
+        });
+        if (!showtime) throw new NotFoundError("Suất chiếu không tồn tại trong hệ thống");
+        if (showtime.status !== "SCHEDULED") throw new ConflictError("Suất chiếu này hiện không mở để đặt vé");
+        if (new Date() >= showtime.startTime) throw new ConflictError("Suất chiếu đã bắt đầu hoặc đã qua, không thể thao tác");
+
+        // 2. Query requested showtime seats (supports either ShowtimeSeat ID or physical Seat ID)
+        let showtimeSeats = await tx.showtimeSeat.findMany({
+          where: {
+            OR: [
+              { id: { in: data.showtimeSeatIds } },
+              { seatId: { in: data.showtimeSeatIds } },
+            ],
+            showtimeId: data.showtimeId,
           },
-        },
-      });
-      await tx.showtimeSeat.updateMany({
-        where: { reservationId: reservation.id, status: "HELD" },
-        data: { ownerBookingId: booking.id },
-      });
-      return tx.booking.findUniqueOrThrow({
-        where: { id: booking.id },
-        include: bookingInclude,
-      });
-    });
+          include: { seat: true },
+        });
+
+        if (showtimeSeats.length !== data.showtimeSeatIds.length) {
+          throw new NotFoundError("Một hoặc nhiều ghế được chọn không tồn tại trong suất chiếu này");
+        }
+
+        // Lock the selected seat rows until this transaction finishes. This
+        // prevents two concurrent requests from both creating an active
+        // booking, while still preserving BookingSeat rows from cancelled
+        // bookings as historical records.
+        for (const seatId of showtimeSeats.map((seat) => seat.id).sort()) {
+          await tx.$queryRaw`SELECT id FROM showtime_seats WHERE id = ${seatId} FOR UPDATE`;
+        }
+        showtimeSeats = await tx.showtimeSeat.findMany({
+          where: { id: { in: showtimeSeats.map((seat) => seat.id) } },
+          include: { seat: true },
+        });
+
+        const now = new Date();
+
+        // Payment can only start from seats that are still held by this user.
+        for (const s of showtimeSeats) {
+          if (!s.seat.active) {
+            throw new NotFoundError("Một hoặc nhiều ghế được chọn không tồn tại trong suất chiếu này");
+          }
+          if (s.status !== "HELD" || s.heldByUserId !== data.userId) throw new ConflictError("Bạn cần giữ ghế trước khi tiến hành thanh toán");
+          if (!s.holdExpiresAt || s.holdExpiresAt <= now) throw new ConflictError("Thời gian giữ ghế đã hết hạn, vui lòng chọn lại ghế");
+        }
+
+        // 3. Ensure these seats are not already attached to another active booking.
+        const actualShowtimeSeatIds = showtimeSeats.map((s) => s.id);
+
+        // Opportunistically mark any stale pending bookings attached to these seats as EXPIRED
+        await tx.booking.updateMany({
+          where: {
+            status: "PENDING",
+            expiresAt: { lte: now },
+            bookingSeats: { some: { showtimeSeatId: { in: actualShowtimeSeatIds } } },
+          },
+          data: { status: "EXPIRED" },
+        });
+
+        const conflictingBookings = await tx.booking.findMany({
+          where: {
+            OR: [
+              { status: "CONFIRMED" },
+              { status: "PENDING", expiresAt: { gt: now } },
+            ],
+            bookingSeats: { some: { showtimeSeatId: { in: actualShowtimeSeatIds } } },
+          },
+          include: bookingInclude,
+        });
+
+        // Retrying checkout for the same active hold must be idempotent. This
+        // happens when the customer returns from VNPAY, refreshes checkout, or
+        // clicks the payment button again after the booking was already made.
+        const requestedSeatIds = [...actualShowtimeSeatIds].sort();
+        const reusableBooking = conflictingBookings.find((booking) => {
+          if (booking.status !== "PENDING" || booking.userId !== data.userId) return false;
+          if (!booking.expiresAt || booking.expiresAt <= now) return false;
+          const bookedSeatIds = booking.bookingSeats.map((seat) => seat.showtimeSeatId).sort();
+          return bookedSeatIds.length === requestedSeatIds.length
+            && bookedSeatIds.every((seatId, index) => seatId === requestedSeatIds[index]);
+        });
+        if (reusableBooking) return reusableBooking;
+        if (conflictingBookings.length > 0) throw new ConflictError("Một hoặc nhiều ghế đã được khách hàng khác đặt trước đó");
+
+        // 4. Calculate total amount
+        const totalAmount = showtimeSeats.reduce((sum, s) => sum + Number(s.price), 0);
+
+        const expiresAt = showtimeSeats.reduce<Date>((earliest, seat) => {
+          const value = seat.holdExpiresAt as Date;
+          return value < earliest ? value : earliest;
+        }, showtimeSeats[0]!.holdExpiresAt as Date);
+
+        // 5. Create a PENDING Booking. IPN will confirm it and create tickets.
+        const booking = await tx.booking.create({
+          data: {
+            userId: data.userId,
+            showtimeId: data.showtimeId,
+            bookingCode,
+            totalAmount,
+            status: "PENDING",
+            expiresAt,
+          },
+        });
+
+        // 6. Store the selected seats, but do not create tickets before payment.
+        const seatItems = showtimeSeats.map((showtimeSeat) => {
+          const seatId = randomUUID();
+          return {
+            id: seatId,
+            bookingId: booking.id,
+            showtimeSeatId: showtimeSeat.id,
+            price: showtimeSeat.price,
+          };
+        });
+
+        await tx.bookingSeat.createMany({
+          data: seatItems,
+        });
+
+        // 7. Return complete booking with relations
+        const result = await tx.booking.findUnique({
+          where: { id: booking.id },
+          include: bookingInclude,
+        });
+
+        if (!result) throw new ConflictError("Không thể khởi tạo đơn đặt vé");
+        return result;
+      },
+      {
+        maxWait: 10000,
+        timeout: 30000,
+      },
+    );
+
     return mapBookingDetail(raw);
   }
 
+  async holdSeats(data: HoldSeatsData, expiresAt: Date): Promise<HoldSeatsResult> {
+    return prisma.$transaction(
+      async (tx) => {
+        const now = new Date();
+
+        // 1. Verify showtime exists and is SCHEDULED
+        const showtime = await tx.showtime.findUnique({
+          where: { id: data.showtimeId },
+        });
+        if (!showtime) throw new NotFoundError("Suất chiếu không tồn tại trong hệ thống");
+        if (showtime.status !== "SCHEDULED") throw new ConflictError("Suất chiếu này hiện không mở để đặt vé");
+        if (now >= showtime.startTime) throw new ConflictError("Suất chiếu đã bắt đầu hoặc đã qua, không thể thao tác");
+
+        // 2. Query requested showtime seats
+        const showtimeSeats = await tx.showtimeSeat.findMany({
+          where: {
+            OR: [
+              { id: { in: data.showtimeSeatIds } },
+              { seatId: { in: data.showtimeSeatIds } },
+            ],
+            showtimeId: data.showtimeId,
+          },
+          include: { seat: true },
+        });
+
+        if (showtimeSeats.length !== data.showtimeSeatIds.length) {
+          throw new NotFoundError("Một hoặc nhiều ghế được chọn không tồn tại trong suất chiếu này");
+        }
+
+        const actualShowtimeSeatIds = showtimeSeats.map((s) => s.id);
+
+        // 3. Check seat status conflicts
+        for (const s of showtimeSeats) {
+          if (!s.seat.active) {
+            throw new NotFoundError("Một hoặc nhiều ghế được chọn không tồn tại trong suất chiếu này");
+          }
+          if (s.status === "BOOKED") {
+            throw new ConflictError("Một hoặc nhiều ghế đã được khách hàng khác đặt trước đó");
+          }
+          if (
+            s.status === "HELD" &&
+            s.heldByUserId &&
+            s.heldByUserId !== data.userId &&
+            s.holdExpiresAt &&
+            s.holdExpiresAt > now
+          ) {
+            throw new ConflictError("Một hoặc nhiều ghế đang được người khác giữ, vui lòng chọn ghế khác");
+          }
+        }
+
+        // 4. Release any seats previously held by this user for this showtime that are no longer in this hold
+        await tx.showtimeSeat.updateMany({
+          where: {
+            showtimeId: data.showtimeId,
+            heldByUserId: data.userId,
+            id: { notIn: actualShowtimeSeatIds },
+            status: "HELD",
+          },
+          data: {
+            status: "AVAILABLE",
+            heldByUserId: null,
+            holdExpiresAt: null,
+          },
+        });
+
+        // 5. Atomically update the requested seats to HELD
+        const updateResult = await tx.showtimeSeat.updateMany({
+          where: {
+            id: { in: actualShowtimeSeatIds },
+            OR: [
+              { status: "AVAILABLE" },
+              { status: "HELD", heldByUserId: data.userId },
+              { status: "HELD", holdExpiresAt: { lte: now } },
+            ],
+          },
+          data: {
+            status: "HELD",
+            heldByUserId: data.userId,
+            holdExpiresAt: expiresAt,
+          },
+        });
+
+        if (updateResult.count !== actualShowtimeSeatIds.length) {
+          throw new ConflictError("Một hoặc nhiều ghế đang được người khác giữ, vui lòng chọn ghế khác");
+        }
+
+        return {
+          showtimeId: data.showtimeId,
+          heldSeatIds: actualShowtimeSeatIds,
+          holdExpiresAt: expiresAt,
+          expiresInSeconds: Math.max(0, Math.floor((expiresAt.getTime() - Date.now()) / 1000)),
+        };
+      },
+      {
+        maxWait: 10000,
+        timeout: 25000,
+      },
+    );
+  }
+
   async releaseSeats(data: ReleaseSeatsData): Promise<number> {
-    return withShowtimeLock(data.showtimeId, async (tx) => {
-      const reservation = await tx.reservation.findUnique({
-        where: { id: data.reservationId },
-        include: { booking: { include: { payments: true } } },
+    return prisma.$transaction(async (tx) => {
+      const heldSeats = await tx.showtimeSeat.findMany({
+        where: {
+          showtimeId: data.showtimeId,
+          heldByUserId: data.userId,
+          status: "HELD",
+          ...(data.showtimeSeatIds && data.showtimeSeatIds.length > 0
+            ? {
+                OR: [
+                  { id: { in: data.showtimeSeatIds } },
+                  { seatId: { in: data.showtimeSeatIds } },
+                ],
+              }
+            : {}),
+        },
+        select: { id: true },
       });
-      if (
-        !reservation ||
-        reservation.userId !== data.userId ||
-        reservation.showtimeId !== data.showtimeId ||
-        reservation.status !== "ACTIVE"
-      )
-        return 0;
-      if (reservation.booking?.payments.some((p) => p.status === "PENDING"))
-        throw new ConflictError(
-          "Thanh toán đang được xác minh, chưa thể giải phóng ghế",
-        );
-      if (reservation.booking && reservation.booking.status !== "PENDING")
-        return 0;
-      // Releasing any part ends this whole reservation, matching checkout's fixed seat set.
-      if (reservation.booking)
-        await tx.booking.update({
-          where: { id: reservation.booking.id },
+
+      if (heldSeats.length === 0) return 0;
+      const selectedIds = heldSeats.map((seat) => seat.id);
+
+      // A checkout may already have created a PENDING booking for this hold.
+      // Releasing any seat from it means cancelling the whole pending order,
+      // otherwise My Tickets would keep showing an order that can no longer be paid.
+      const pendingBookings = await tx.booking.findMany({
+        where: {
+          userId: data.userId,
+          showtimeId: data.showtimeId,
+          status: "PENDING",
+          bookingSeats: { some: { showtimeSeatId: { in: selectedIds } } },
+        },
+        select: {
+          id: true,
+          bookingSeats: { select: { showtimeSeatId: true } },
+        },
+      });
+
+      const pendingBookingIds = pendingBookings.map((booking) => booking.id);
+      if (pendingBookingIds.length > 0) {
+        await tx.booking.updateMany({
+          where: { id: { in: pendingBookingIds }, status: "PENDING" },
           data: { status: "CANCELLED" },
         });
+        await tx.payment.updateMany({
+          where: { bookingId: { in: pendingBookingIds }, status: "PENDING" },
+          data: { status: "EXPIRED" },
+        });
+      }
+
+      const seatIdsToRelease = Array.from(new Set([
+        ...selectedIds,
+        ...pendingBookings.flatMap((booking) =>
+          booking.bookingSeats.map((seat) => seat.showtimeSeatId)),
+      ]));
       const result = await tx.showtimeSeat.updateMany({
-        where: { reservationId: reservation.id, status: "HELD" },
+        where: {
+          id: { in: seatIdsToRelease },
+          heldByUserId: data.userId,
+          status: "HELD",
+        },
         data: {
           status: "AVAILABLE",
-          reservationId: null,
-          ownerBookingId: null,
           heldByUserId: null,
           holdExpiresAt: null,
         },
       });
-      await tx.reservation.update({
-        where: { id: reservation.id },
-        data: { status: "RELEASED" },
-      });
       return result.count;
-    });
+    }, { maxWait: 10_000, timeout: 25_000 });
   }
 
   async findById(id: string): Promise<BookingDetail | null> {
@@ -405,18 +480,26 @@ export class PrismaBookingRepository implements BookingRepository {
   }
 
   async findByCode(bookingCode: string): Promise<BookingDetail | null> {
-    const row = await prisma.booking.findUnique({ where: { bookingCode } });
-    return row ? this.findById(row.id) : null;
+    const booking = await prisma.booking.findUnique({
+      where: { bookingCode },
+      select: { id: true },
+    });
+    if (booking) await expireStaleBookings({ bookingId: booking.id });
+    const raw = await prisma.booking.findUnique({
+      where: { bookingCode },
+      include: bookingInclude,
+    });
+    return raw ? mapBookingDetail(raw) : null;
   }
 
   async findAll(filters: BookingFilters = {}): Promise<BookingDetail[]> {
     await expireStaleBookings(filters.userId ? { userId: filters.userId } : {});
     const list = await prisma.booking.findMany({
       where: {
-        ...(filters.userId ? { userId: filters.userId } : {}),
-        ...(filters.showtimeId ? { showtimeId: filters.showtimeId } : {}),
-        ...(filters.status ? { status: filters.status } : {}),
-        ...(filters.bookingCode ? { bookingCode: filters.bookingCode } : {}),
+        ...(filters.userId !== undefined ? { userId: filters.userId } : {}),
+        ...(filters.showtimeId !== undefined ? { showtimeId: filters.showtimeId } : {}),
+        ...(filters.status !== undefined ? { status: filters.status } : {}),
+        ...(filters.bookingCode !== undefined ? { bookingCode: filters.bookingCode } : {}),
       },
       include: bookingInclude,
       orderBy: { createdAt: "desc" },
@@ -425,61 +508,95 @@ export class PrismaBookingRepository implements BookingRepository {
   }
 
   async cancel(id: string, reason?: string): Promise<BookingDetail | null> {
-    const context = await prisma.booking.findUnique({
-      where: { id },
-      select: { showtimeId: true },
-    });
-    if (!context) return null;
-    const raw = await withShowtimeLock(context.showtimeId, async (tx) => {
-      const booking = await tx.booking.findUniqueOrThrow({
-        where: { id },
-        include: bookingInclude,
-      });
-      if (booking.status === "CANCELLED" || booking.status === "EXPIRED")
-        return booking;
-      if (booking.payments.some((p) => p.status === "PENDING"))
-        throw new ConflictError(
-          "Thanh toán đang được xác minh, chưa thể hủy đơn",
-        );
-      const now = new Date();
-      if (now >= booking.showtime.startTime)
-        throw new ConflictError("Suất chiếu đã bắt đầu");
-      if (
-        booking.status === "CONFIRMED" &&
-        (now.getTime() >
-          booking.showtime.startTime.getTime() - 2 * 60 * 60 * 1000 ||
-          booking.tickets.some((t) => t.status === "USED"))
-      ) {
-        throw new ConflictError(
-          "Chỉ được hủy vé chưa sử dụng trước giờ chiếu ít nhất 120 phút",
-        );
-      }
-      await tx.booking.update({ where: { id }, data: { status: "CANCELLED" } });
-      await tx.ticket.updateMany({
-        where: { bookingId: id },
-        data: { status: "CANCELLED" },
-      });
-      for (const payment of booking.payments.filter(
-        (p) => p.status === "SUCCESS",
-      ))
-        await recordRefundObligation(
-          tx,
-          payment.id,
-          reason?.trim() || "Customer cancelled booking",
-        );
-      await releaseOwnedSeats(tx, id);
-      if (booking.reservationId)
-        await tx.reservation.update({
-          where: { id: booking.reservationId },
-          data: { status: "RELEASED" },
+    const raw = await prisma.$transaction(
+      async (tx) => {
+        const current = await tx.booking.findUnique({
+          where: { id },
+          include: {
+            bookingSeats: true,
+            showtime: true,
+            tickets: true,
+            payments: { include: { refund: true }, orderBy: { createdAt: "desc" } },
+          },
         });
-      return tx.booking.findUniqueOrThrow({
-        where: { id },
-        include: bookingInclude,
-      });
-    });
-    return mapBookingDetail(raw);
+
+        if (!current) return null;
+        if (current.status === "CANCELLED") throw new ConflictError("Đơn hàng này đã bị hủy trước đó");
+        if (current.status === "EXPIRED") throw new ConflictError("Đơn hàng này đã hết hạn thanh toán");
+        if (new Date() >= current.showtime.startTime) throw new ConflictError("Suất chiếu đã bắt đầu hoặc đã qua, không thể thao tác");
+        if (current.status === "CONFIRMED") {
+          const cutoff = new Date(current.showtime.startTime.getTime() - 2 * 60 * 60 * 1000);
+          if (new Date() > cutoff) throw new ConflictError("Đã quá thời gian cho phép hủy vé (trước giờ chiếu 60 phút)");
+          if (current.tickets.some((ticket) => ticket.status === "USED")) throw new ConflictError("Vé trong đơn hàng đã được sử dụng để vào rạp, không thể hủy");
+        }
+
+        const successfulPayment = current.payments.find((payment) =>
+          payment.status === "SUCCESS" || payment.status === "REFUND_PENDING" || payment.status === "REFUNDED",
+        );
+        if (current.status === "CONFIRMED" && !successfulPayment) throw new NotFoundError("Không tìm thấy thông tin thanh toán cho đơn hàng này");
+        if (successfulPayment?.status === "REFUNDED" || successfulPayment?.refund?.status === "SUCCESS") {
+          throw new ConflictError("Khoản thanh toán của đơn hàng này đã được hoàn tiền trước đó");
+        }
+
+        // Update booking to CANCELLED
+        await tx.booking.update({
+          where: { id },
+          data: { status: "CANCELLED" },
+        });
+
+        // Update all tickets to CANCELLED
+        await tx.ticket.updateMany({
+          where: { bookingId: id },
+          data: { status: "CANCELLED" },
+        });
+
+        // Sandbox project: simulate a full refund internally without calling VNPAY Refund API.
+        if (successfulPayment) {
+          await tx.payment.update({
+            where: { id: successfulPayment.id },
+            data: { status: "REFUND_PENDING" },
+          });
+          await tx.refund.create({
+            data: {
+              paymentId: successfulPayment.id,
+              refundCode: `REF-${Date.now().toString(36).toUpperCase()}-${randomUUID().slice(0, 6).toUpperCase()}`,
+              amount: successfulPayment.amount,
+              reason: reason?.trim() || "Customer cancelled booking",
+              status: "SUCCESS",
+              completedAt: new Date(),
+            },
+          });
+          await tx.payment.update({
+            where: { id: successfulPayment.id },
+            data: { status: "REFUNDED" },
+          });
+        }
+
+        // Release seats back to AVAILABLE
+        const showtimeSeatIds = current.bookingSeats.map((bs) => bs.showtimeSeatId);
+        await tx.showtimeSeat.updateMany({
+          where: { id: { in: showtimeSeatIds } },
+          data: {
+            status: "AVAILABLE",
+            heldByUserId: null,
+            holdExpiresAt: null,
+          },
+        });
+
+        return tx.booking.findUnique({
+          where: { id },
+          include: bookingInclude,
+        });
+      },
+      {
+        maxWait: 10000,
+        timeout: 25000,
+      },
+    );
+
+    return raw ? mapBookingDetail(raw) : null;
   }
 }
+
 
 export const bookingRepository = new PrismaBookingRepository();

@@ -64,20 +64,6 @@ export const bookingPaths = {
     },
   },
 
-  "/api/bookings/hold": {
-    post: { tags: ["Bookings"], security: bearer, summary: "Hold seats and receive reservationId",
-      requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["showtimeId", "showtimeSeatIds"], properties: {
-        showtimeId: { type: "string", format: "uuid" }, showtimeSeatIds: { type: "array", minItems: 1, maxItems: 8, items: { type: "string", format: "uuid" } },
-        durationMinutes: { type: "integer", minimum: 1, maximum: 30, default: 10 },
-      } } } } }, responses: { "200": { description: "reservationId, heldSeatIds, holdExpiresAt and expiresInSeconds" }, "409": { description: "Seats unavailable or an existing checkout must first be resolved" } } },
-  },
-  "/api/bookings/release": {
-    post: { tags: ["Bookings"], security: bearer, summary: "Release the complete identified reservation",
-      requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["reservationId", "showtimeId"], properties: {
-        reservationId: { type: "string", format: "uuid" }, showtimeId: { type: "string", format: "uuid" },
-      } } } } }, responses: { "200": { description: "releasedCount. Stale reservations release zero seats" }, "409": { description: "Payment outcome still unresolved" } } },
-  },
-
   "/api/bookings/my-bookings": {
     get: {
       tags: ["Bookings"],
@@ -113,7 +99,7 @@ export const bookingPaths = {
       security: bearer,
         summary: "Hủy đơn đặt vé và tự động giải phóng ghế",
         description:
-          "Booking đã thanh toán chỉ được hủy trước giờ chiếu ít nhất 2 giờ. Hệ thống trả ghế về AVAILABLE và ghi nhận nghĩa vụ hoàn tiền PENDING để đối soát và xử lý. Thanh toán chưa rõ kết quả trả 409.",
+          "Booking đã thanh toán chỉ được hủy trước giờ chiếu ít nhất 2 giờ. Hệ thống trả ghế về AVAILABLE và ghi nhận hoàn tiền toàn phần mô phỏng; không gọi VNPAY Refund API.",
         parameters: [idParameter],
         requestBody: {
           required: false,
@@ -127,7 +113,7 @@ export const bookingPaths = {
           },
         },
         responses: {
-          "200": { description: "Hủy vé, nhả ghế sở hữu và ghi nhận hoàn tiền chờ xử lý" },
+          "200": { description: "Hủy vé, nhả ghế và hoàn tiền mô phỏng thành công" },
         "401": { description: "Chưa đăng nhập" },
         "403": { description: "Không có quyền hủy vé của người khác" },
         "404": { description: "Đơn đặt vé không tồn tại" },

@@ -55,7 +55,7 @@ export const MyBookingsPage: React.FC = () => {
   const handleCancelBooking = async (bookingId: string) => {
     const booking = bookings.find((item) => item.id === bookingId);
     const refundNotice = booking?.status === 'CONFIRMED'
-      ? ' Yêu cầu hoàn tiền sẽ được ghi nhận ở trạng thái chờ xử lý nếu suất chiếu còn ít nhất 2 giờ.'
+      ? ' Khoản tiền sẽ được ghi nhận hoàn tiền mô phỏng nếu suất chiếu còn ít nhất 2 giờ.'
       : '';
     const confirmed = window.confirm(
       `Bạn có chắc chắn muốn hủy đơn đặt vé này không? Toàn bộ ghế sẽ được trả về trạng thái trống.${refundNotice}`
@@ -311,12 +311,9 @@ export const MyBookingsPage: React.FC = () => {
                       >
                         {statusView.label}
                       </span>
-                      {b.payments?.some((payment) => payment.status === 'REFUND_PENDING') && (
-                        <span className="text-[10px] font-semibold text-amber-300">Hoàn tiền đang chờ xử lý</span>
-                      )}
                       {successfulRefund && (
                         <span className="text-[10px] font-semibold text-sky-300">
-                          Hoàn tiền đã ghi nhận {Number(successfulRefund.amount).toLocaleString('vi-VN')} đ
+                          Đã hoàn mô phỏng {Number(successfulRefund.amount).toLocaleString('vi-VN')} đ
                         </span>
                       )}
                     </div>

@@ -16,7 +16,6 @@ export const TicketStatus = {
 export type TicketStatus = (typeof TicketStatus)[keyof typeof TicketStatus];
 
 export interface Booking {
-  reservationId: string | null;
   id: string;
   userId: string;
   showtimeId: string;

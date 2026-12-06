@@ -66,14 +66,12 @@ export interface ShowtimeSeat {
   seatId: string;
   status: 'AVAILABLE' | 'HELD' | 'BOOKED';
   price: number;
-  reservationId?: string | null;
   heldByUserId?: string | null;
   holdExpiresAt?: string | null;
   seat: Seat;
 }
 
 export interface HoldSeatsResponse {
-  reservationId: string;
   showtimeId: string;
   heldSeatIds: string[];
   holdExpiresAt: string;

@@ -4,7 +4,6 @@ import type {
 } from "../models/booking.model.js";
 
 export interface CreateBookingData {
-  reservationId: string;
   userId: string;
   showtimeId: string;
   showtimeSeatIds: string[];
@@ -18,7 +17,6 @@ export interface HoldSeatsData {
 }
 
 export interface HoldSeatsResult {
-  reservationId: string;
   showtimeId: string;
   heldSeatIds: string[];
   holdExpiresAt: Date;
@@ -26,7 +24,6 @@ export interface HoldSeatsResult {
 }
 
 export interface ReleaseSeatsData {
-  reservationId: string;
   userId: string;
   showtimeId: string;
   showtimeSeatIds?: string[] | undefined;
