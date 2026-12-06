@@ -1,188 +1,177 @@
-import React, { useState, useEffect } from 'react';
-import { useNavigate, useLocation } from 'react-router-dom';
+import React, { useState, useEffect, useRef } from 'react';
+import { useNavigate, useLocation, useParams } from 'react-router-dom';
 import { Star, AlertCircle, Armchair, Clock, AlertTriangle, X, ShieldCheck, QrCode, CreditCard } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../api/client';
+import type { BookingDetail } from '../types';
+import { checkoutStatus, loadCheckout, saveCheckoutDraft } from '../booking/checkout-state';
+import type { CheckoutDraft } from '../booking/checkout-state';
 import { BookingStepper } from '../components/booking/BookingStepper';
 
 export const CheckoutPage: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
-  const { user, isAuthenticated, openAuthModal } = useAuth();
+  const { showtimeId: routeShowtimeId } = useParams<{ showtimeId: string }>();
+  const { user, isAuthenticated, isLoading: authLoading, openAuthModal } = useAuth();
 
-  const [bookingDraft, setBookingDraft] = useState<any>(null);
-  const [paymentMethod] = useState<'VNPAY'>('VNPAY');
-
+  const [bookingDraft, setBookingDraft] = useState<CheckoutDraft | null>(null);
+  const [activeBooking, setActiveBooking] = useState<BookingDetail | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [restoring, setRestoring] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [pendingBookingId, setPendingBookingId] = useState<string | null>(null);
-  const [pendingBookingCode, setPendingBookingCode] = useState<string | null>(null);
-
-  // Seat hold timer states
-  const [holdExpiresAt, setHoldExpiresAt] = useState<Date | null>(null);
-  const [remainingSeconds, setRemainingSeconds] = useState<number>(600);
-  const [isExpired, setIsExpired] = useState(false);
+  const [remainingSeconds, setRemainingSeconds] = useState(0);
+  const actionRunning = useRef(false);
+  const knownBookingId = useRef<string | null>(null);
+  const requestVersion = useRef(0);
+  const showtimeIdRef = useRef<string | null>(null);
+  const status = checkoutStatus(activeBooking);
+  const isExpired = !status.pendingPayment && !!bookingDraft &&
+    Date.parse(bookingDraft.holdExpiresAt || '') <= Date.now();
+  const canPay = !restoring && !isSubmitting && remainingSeconds > 0 && status.canPay;
 
   useEffect(() => {
-    const passed = location.state;
-    let draft = passed;
-    if (!draft) {
-      const stored = sessionStorage.getItem('ticketor_booking_draft');
-      if (stored) {
-        draft = JSON.parse(stored);
-      }
-    }
-
-    if (draft?.reservationId) {
-      setBookingDraft(draft);
-      const storedPendingId = draft.pendingBookingId
-        || sessionStorage.getItem('ticketor_pending_booking_id');
-      if (storedPendingId) {
-        api.getBookingById(storedPendingId).then((res) => {
-          const booking = res.data;
-          const selectedIds = (draft.selectedSeats || []).map((seat: any) => seat.id).sort();
-          const bookingSeatIds = (booking?.bookingSeats || []).map((seat: any) => seat.showtimeSeatId).sort();
-          const sameSeats = selectedIds.length === bookingSeatIds.length
-            && selectedIds.every((id: string, index: number) => id === bookingSeatIds[index]);
-          const stillActive = booking?.status === 'PENDING'
-            && !!booking.expiresAt
-            && new Date(booking.expiresAt).getTime() > Date.now();
-
-          if (stillActive && booking.showtimeId === draft.showtime?.id && sameSeats) {
-            setPendingBookingId(booking.id);
-            setPendingBookingCode(booking.bookingCode);
-          } else if (sessionStorage.getItem('ticketor_pending_booking_id') === storedPendingId) {
-            sessionStorage.removeItem('ticketor_pending_booking_id');
-          }
-        }).catch(() => {
-          if (sessionStorage.getItem('ticketor_pending_booking_id') === storedPendingId) {
-            sessionStorage.removeItem('ticketor_pending_booking_id');
-          }
-        });
-      }
-      if (draft.holdExpiresAt) {
-        const expires = new Date(draft.holdExpiresAt);
-        setHoldExpiresAt(expires);
-        const diff = Math.max(0, Math.floor((expires.getTime() - Date.now()) / 1000));
-        setRemainingSeconds(diff);
-        if (diff <= 0) {
-          setIsExpired(true);
+    if (authLoading) return;
+    setRestoring(true);
+    setBookingDraft(null);
+    setActiveBooking(null);
+    knownBookingId.current = null;
+    let disposed = false;
+    let fetching = false;
+    const restore = async () => {
+      if (fetching || actionRunning.current) return;
+      fetching = true;
+      const version = ++requestVersion.current;
+      try {
+        if (!user) {
+          setRestoring(false);
+          return;
         }
-      } else {
-        // Fallback to 10 minutes if no expiration timestamp found
-        const fallbackExpires = new Date(Date.now() + 10 * 60 * 1000);
-        setHoldExpiresAt(fallbackExpires);
-        setRemainingSeconds(600);
+        let showtimeId = routeShowtimeId;
+        if (!showtimeId) {
+          let stored: Partial<CheckoutDraft> | null = null;
+          try {
+            stored = JSON.parse(sessionStorage.getItem('ticketor_booking_draft') || 'null');
+          } catch { /* Recover from the pending booking below. */ }
+          showtimeId = location.state?.showtime?.id || stored?.showtimeId || stored?.showtime?.id;
+        }
+        if (!showtimeId) {
+          const id = sessionStorage.getItem('ticketor_pending_booking_id');
+          if (id) {
+            const response = await api.getBookingById(id);
+            if (response.success && response.data?.userId === user.id) showtimeId = response.data.showtimeId;
+          }
+        }
+        if (!showtimeId) throw new Error('Không tìm thấy lượt giữ ghế. Vui lòng quay lại chọn suất chiếu.');
+        showtimeIdRef.current = showtimeId;
+        const checkout = await loadCheckout(showtimeId, user.id);
+        if (disposed || version !== requestVersion.current) return;
+        if (!checkout.draft) {
+          const id = knownBookingId.current || sessionStorage.getItem('ticketor_pending_booking_id');
+          if (id) {
+            const response = await api.getBookingById(id);
+            if (disposed || version !== requestVersion.current) return;
+            if (response.success && response.data?.userId === user.id &&
+                response.data.showtimeId === showtimeId && response.data.status !== 'PENDING') {
+              navigate(`/payment/result?bookingId=${encodeURIComponent(id)}`, { replace: true });
+              return;
+            }
+          }
+          throw new Error('Lượt giữ ghế đã kết thúc. Vui lòng quay lại sơ đồ ghế.');
+        }
+        knownBookingId.current = checkout.booking?.id ?? null;
+        setActiveBooking(checkout.booking);
+        setBookingDraft(checkout.draft);
+        saveCheckoutDraft(checkout.draft);
+        setRestoring(false);
+      } catch (err) {
+        if (!disposed && version === requestVersion.current) {
+          setRestoring(true);
+          setError(err instanceof Error ? err.message : 'Không thể kiểm tra đơn thanh toán.');
+        }
+      } finally {
+        fetching = false;
       }
-    } else {
-      navigate('/');
-    }
-  }, [location, navigate]);
+    };
+    void restore();
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') void restore();
+    }, 3500);
+    window.addEventListener('focus', restore);
+    return () => {
+      disposed = true;
+      requestVersion.current++;
+      clearInterval(timer);
+      window.removeEventListener('focus', restore);
+    };
+  }, [routeShowtimeId, location.key, navigate, user?.id, authLoading]);
 
-  // Auto-dismiss transient error after 5 seconds
   useEffect(() => {
-    if (!error) return;
-    const timer = setTimeout(() => {
-      setError(null);
-    }, 5000);
-    return () => clearTimeout(timer);
-  }, [error]);
-
-  // Active countdown timer
-  useEffect(() => {
-    if (!holdExpiresAt) return;
-
-    const interval = setInterval(() => {
-      const diff = Math.max(0, Math.floor((holdExpiresAt.getTime() - Date.now()) / 1000));
-      setRemainingSeconds(diff);
-
-      if (diff <= 0) {
-        setIsExpired(true);
-        sessionStorage.removeItem('ticketor_booking_draft');
-        sessionStorage.removeItem('ticketor_pending_booking_id');
-        clearInterval(interval);
-      }
-    }, 1000);
-
-    return () => clearInterval(interval);
-  }, [holdExpiresAt]);
-
-  if (!bookingDraft) return null;
-
-  const showtime = bookingDraft.showtime;
-  const movie = showtime?.movie;
-  const cinema = showtime?.room?.cinema;
-  const selectedSeats = bookingDraft.selectedSeats || [];
-  const grandTotal =
-    bookingDraft.totalSeatsAmount ||
-    selectedSeats.reduce((sum: number, s: any) => sum + Number(s.price || 0), 0);
+    const tick = () => {
+      const deadline = Date.parse(bookingDraft?.holdExpiresAt || '');
+      setRemainingSeconds(Number.isFinite(deadline)
+        ? Math.max(0, Math.floor((deadline - Date.now()) / 1000)) : 0);
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [bookingDraft?.holdExpiresAt]);
 
   const handleReturnToSeats = () => {
-    sessionStorage.removeItem('ticketor_booking_draft');
-    sessionStorage.removeItem('ticketor_pending_booking_id');
-    if (showtime?.id) {
-      navigate(`/booking/${showtime.id}`);
-    } else {
-      navigate('/');
-    }
+    const id = routeShowtimeId || showtimeIdRef.current;
+    navigate(id ? `/booking/${id}` : '/');
   };
 
+  if (!bookingDraft || (!user && !authLoading)) {
+    return (
+      <div className="max-w-xl mx-auto px-4 py-20 text-center space-y-4">
+        <p>{error || (user || authLoading ? 'Đang kiểm tra lượt giữ ghế...' : 'Vui lòng đăng nhập để tiếp tục đơn của bạn.')}</p>
+        {!user && !authLoading && <button onClick={() => openAuthModal('login')}>Đăng nhập</button>}
+        <button onClick={handleReturnToSeats}>Quay lại chọn ghế</button>
+      </div>
+    );
+  }
+
+  const showtime = bookingDraft.showtime;
+  const movie = showtime.movie;
+  const cinema = showtime.room?.cinema;
+  const selectedSeats = bookingDraft.selectedSeats;
+  const grandTotal = bookingDraft.totalSeatsAmount;
+
   const handleCompletePayment = async () => {
+    if (actionRunning.current || !canPay || !user) return;
     if (!isAuthenticated) {
       openAuthModal('login');
       return;
     }
-
-    if (isExpired || remainingSeconds <= 0) {
-      setError('Thời gian giữ ghế đã hết hạn. Vui lòng chọn lại ghế để tiếp tục.');
-      return;
-    }
-
-    if (paymentMethod !== 'VNPAY') {
-      setError('Giai đoạn này chỉ hỗ trợ thanh toán mô phỏng qua VNPAY Sandbox.');
-      return;
-    }
-
+    actionRunning.current = true;
+    requestVersion.current++;
     setError(null);
     setIsSubmitting(true);
-
     try {
-      let bookingId = pendingBookingId;
-      let bookingCode: string | undefined = pendingBookingCode || undefined;
-
-      if (!bookingId) {
-        const seatIds = selectedSeats.map((s: any) => s.id);
-        const res = await api.createBooking({
-          reservationId: bookingDraft.reservationId,
+      const checkout = await loadCheckout(showtime.id, user.id);
+      if (!checkout.draft || !checkoutStatus(checkout.booking).canPay ||
+          Date.parse(checkout.draft.holdExpiresAt || '') <= Date.now())
+        throw new Error('Đơn đã hết thời hạn thanh toán hoặc cần xác minh. Vui lòng kiểm tra trạng thái.');
+      let booking = checkout.booking;
+      if (!booking) {
+        const response = await api.createBooking({
+          reservationId: checkout.draft.reservationId,
           showtimeId: showtime.id,
-          showtimeSeatIds: seatIds,
+          showtimeSeatIds: checkout.draft.selectedSeatIds,
         });
-
-        if (!res.success || !res.data) {
-          throw new Error(res.message || 'Xử lý đặt vé thất bại. Vui lòng thử lại.');
-        }
-
-        const createdBookingId = res.data.id as string;
-        bookingId = createdBookingId;
-        bookingCode = res.data.bookingCode;
-        setPendingBookingId(createdBookingId);
-        setPendingBookingCode(bookingCode || null);
-        sessionStorage.setItem('ticketor_pending_booking_id', createdBookingId);
-        const storedDraft = sessionStorage.getItem('ticketor_booking_draft');
-        if (storedDraft) {
-          sessionStorage.setItem(
-            'ticketor_booking_draft',
-            JSON.stringify({ ...JSON.parse(storedDraft), pendingBookingId: createdBookingId }),
-          );
-        }
+        if (!response.success || !response.data)
+          throw new Error(response.message || 'Không thể tạo đơn thanh toán.');
+        booking = response.data as BookingDetail;
       }
-
-      if (!bookingId) throw new Error('Không xác định được booking cần thanh toán.');
-      const activeBookingId = bookingId;
+      knownBookingId.current = booking.id;
+      setActiveBooking(booking);
+      const draft = { ...checkout.draft, pendingBookingId: booking.id };
+      saveCheckoutDraft(draft);
+      const activeBookingId = booking.id;
+      const bookingCode = booking.bookingCode;
       const paymentRes = await api.createVnpayPayment(activeBookingId);
-      if (!paymentRes.success || !paymentRes.data?.paymentUrl) {
-        throw new Error(paymentRes.message || 'Không thể tạo liên kết thanh toán VNPAY.');
-      }
+      if (!paymentRes.success || !paymentRes.data?.paymentUrl)
+        throw new Error(paymentRes.message || 'Không thể phục hồi liên kết VNPAY.');
 
       // Save receipt state with populated data
       sessionStorage.setItem(
@@ -203,13 +192,14 @@ export const CheckoutPage: React.FC = () => {
         })
       );
 
-      sessionStorage.removeItem('ticketor_booking_draft');
+      // Preserve recovery data when leaving for the provider.
       sessionStorage.setItem('ticketor_pending_booking_id', activeBookingId);
       window.location.assign(paymentRes.data.paymentUrl);
     } catch (err: any) {
       console.error('Booking checkout error:', err);
       setError(err.message || 'Đặt vé thất bại. Một số ghế có thể đã hết hạn giữ chỗ hoặc được người khác đặt trước.');
     } finally {
+      actionRunning.current = false;
       setIsSubmitting(false);
     }
   };
@@ -268,7 +258,7 @@ export const CheckoutPage: React.FC = () => {
             </div>
             <div>
               <div className="text-xs text-white font-bold flex items-center gap-2">
-                <span>Thời gian giữ ghế thanh toán</span>
+                <span>{status.pendingPayment ? 'Đang chờ kết quả thanh toán' : 'Thời gian bắt đầu thanh toán'}</span>
                 {isLowTime && (
                   <span className="text-[10px] px-2 py-0.5 rounded bg-red-500 text-white font-bold">
                     Sắp hết giờ!
@@ -281,9 +271,11 @@ export const CheckoutPage: React.FC = () => {
                 )}
               </div>
               <div className="text-[11px] text-[#A0A0B0] mt-0.5">
-                {isExpired
-                  ? 'Hết thời gian giữ ghế. Vui lòng bấm chọn lại ghế để thực hiện lại.'
-                  : 'Ghế của bạn đang được tạm khóa. Vui lòng hoàn tất thanh toán trước khi hết giờ.'}
+                {status.reviewRequired
+                  ? 'Chưa xác định được kết quả giao dịch. Vui lòng liên hệ hỗ trợ và cung cấp mã đơn.'
+                  : status.pendingPayment
+                    ? 'Ghế được bảo vệ trong lúc xác minh. Hết thời hạn tiếp tục thanh toán, bạn vẫn có thể kiểm tra kết quả.'
+                    : 'Hoàn tất bước thanh toán trước thời hạn hiển thị.'}
               </div>
             </div>
           </div>
@@ -298,7 +290,7 @@ export const CheckoutPage: React.FC = () => {
                   isExpired ? 'text-red-400' : isLowTime ? 'text-red-400' : 'text-[#FCFC65]'
                 }`}
               >
-                {formattedCountdown}
+                {status.pendingPayment && remainingSeconds <= 0 ? 'Đang xác minh' : formattedCountdown}
               </span>
             </div>
           </div>
@@ -517,7 +509,7 @@ export const CheckoutPage: React.FC = () => {
             <div className="pt-2 space-y-2.5">
               <button
                 onClick={handleCompletePayment}
-                disabled={isSubmitting || isExpired || remainingSeconds <= 0}
+                disabled={!canPay}
                 className="w-full py-3.5 rounded-xl bg-[#FCFC65] hover:bg-[#EAEA48] disabled:opacity-40 disabled:cursor-not-allowed text-[#08080C] font-bold text-xs shadow-neon transition transform active:scale-95 flex items-center justify-center gap-2"
               >
                 {isSubmitting ? (
@@ -526,10 +518,18 @@ export const CheckoutPage: React.FC = () => {
                     <span>Đang tạo liên kết VNPAY...</span>
                   </>
                 ) : (
-                  <span>Thanh toán qua VNPAY Sandbox</span>
+                  <span>{status.pendingPayment ? 'Tiếp tục thanh toán VNPAY' : 'Thanh toán qua VNPAY Sandbox'}</span>
                 )}
               </button>
 
+              {activeBooking && (
+                <button
+                  onClick={() => navigate(`/payment/result?bookingId=${encodeURIComponent(activeBooking.id)}`)}
+                  className="w-full py-2.5 rounded-xl border border-[#2E2E3E] text-xs font-semibold"
+                >
+                  Kiểm tra kết quả thanh toán
+                </button>
+              )}
               <button
                 onClick={handleReturnToSeats}
                 className="w-full py-2.5 rounded-xl border border-[#2E2E3E] text-xs font-semibold text-gray-300 hover:text-white hover:bg-[#1A1A26] transition"
@@ -551,7 +551,7 @@ export const CheckoutPage: React.FC = () => {
             <div>
               <h3 className="text-lg font-bold text-white">Hết thời gian giữ ghế</h3>
               <p className="text-xs text-[#8E8E9E] mt-2 leading-relaxed">
-                Thời gian 10 phút tạm khóa giữ ghế của bạn đã hết hạn. Hệ thống đã tự động giải phóng ghế để nhường quyền chọn cho khách hàng khác. Vui lòng chọn lại ghế để tiếp tục đặt vé.
+                Đã hết thời gian bắt đầu thanh toán. Quay lại sơ đồ ghế để tải trạng thái mới nhất từ hệ thống.
               </p>
             </div>
             <button

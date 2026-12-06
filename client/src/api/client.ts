@@ -150,6 +150,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  getActiveCheckout: (showtimeId: string) =>
+    request<BookingDetail | null>(`/bookings/active-checkout?showtimeId=${encodeURIComponent(showtimeId)}`),
   getMyBookings: () => request('/bookings/my-bookings'),
   getBookingById: (id: string) => request(`/bookings/${id}`),
   cancelBooking: (id: string) =>

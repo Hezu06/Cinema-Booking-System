@@ -1,9 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { Star, AlertCircle, Armchair, Sparkles, Clock, Lock, X } from 'lucide-react';
-import type { Showtime, ShowtimeSeat } from '../types';
+import type { BookingDetail, Showtime, ShowtimeSeat } from '../types';
 import { api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
+import { checkoutStatus, loadCheckout, saveCheckoutDraft } from '../booking/checkout-state';
 import { BookingStepper } from '../components/booking/BookingStepper';
 
 export const SeatSelectionPage: React.FC = () => {
@@ -18,120 +19,64 @@ export const SeatSelectionPage: React.FC = () => {
   const [isHoldingSeats, setIsHoldingSeats] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [activeBooking, setActiveBooking] = useState<BookingDetail | null>(null);
+  const [checkoutLoaded, setCheckoutLoaded] = useState(false);
+  const requestVersion = useRef(0);
+  const actionRunning = useRef(false);
+  const fetchRunning = useRef(false);
+  const paymentPending = checkoutStatus(activeBooking).pendingPayment;
+
   // Active user hold state
   const [userHoldExpiresAt, setUserHoldExpiresAt] = useState<Date | null>(null);
   const [remainingSeconds, setRemainingSeconds] = useState<number>(0);
 
-  // Background silent sync of seat map
-  const syncSeats = async () => {
-    if (!showtimeId) return;
+  const fetchShowtimeAndSeats = async (silent = false) => {
+    if (!showtimeId || actionRunning.current || fetchRunning.current) return;
+    fetchRunning.current = true;
+    const version = ++requestVersion.current;
+    if (!silent) {
+      setIsLoading(true);
+      setCheckoutLoaded(false);
+    }
     try {
-      const seatsRes = await api.getShowtimeSeats(showtimeId);
-      if (seatsRes.success && seatsRes.data) {
-        const loadedSeats: ShowtimeSeat[] = seatsRes.data;
-        setSeats(loadedSeats);
-
-        // Check if any seat currently in selectedSeatIds was held or booked by someone else
-        setSelectedSeatIds((prevSelected) => {
-          return prevSelected.filter((seatId) => {
-            const currentSeat = loadedSeats.find((s) => s.id === seatId);
-            if (!currentSeat) return false;
-            if (currentSeat.status === 'BOOKED') {
-              setError(`Ghế ${currentSeat.seat.rowLabel}${currentSeat.seat.seatNumber} vừa được khách hàng khác đặt mua.`);
-              return false;
-            }
-            const isHoldActive = currentSeat.status === 'HELD';
-            const isHeldByOther =
-              currentSeat.status === 'HELD' &&
-              isHoldActive &&
-              (!user || currentSeat.heldByUserId !== user.id);
-            if (isHeldByOther) {
-              setError(`Ghế ${currentSeat.seat.rowLabel}${currentSeat.seat.seatNumber} vừa có khách hàng khác tạm giữ.`);
-              return false;
-            }
-            return true;
-          });
-        });
-
-        // Check if current user already has active held seats for this showtime
-        if (user) {
-          const now = new Date();
-          const myHeld = loadedSeats.filter(
-            (s) =>
-              s.status === 'HELD' &&
-              s.heldByUserId === user.id &&
-              s.holdExpiresAt &&
-              new Date(s.holdExpiresAt) > now
-          );
-
-          if (myHeld.length > 0) {
-            const expires = myHeld.reduce((earliest, s) => {
-              const d = new Date(s.holdExpiresAt!);
-              return !earliest || d < earliest ? d : earliest;
-            }, null as Date | null);
-
-            if (expires) {
-              setUserHoldExpiresAt(expires);
-              setRemainingSeconds(Math.max(0, Math.floor((expires.getTime() - Date.now()) / 1000)));
-            }
-          } else {
-            setUserHoldExpiresAt(null);
-          }
-        }
-      }
+      const [showtimeRes, seatsRes] = await Promise.all([
+        api.getShowtimeById(showtimeId),
+        api.getShowtimeSeats(showtimeId),
+      ]);
+      if (!showtimeRes.success || !showtimeRes.data || !seatsRes.success || !seatsRes.data)
+        throw new Error('Không thể tải sơ đồ ghế.');
+      const loadedSeats: ShowtimeSeat[] = seatsRes.data;
+      const checkout = user ? await loadCheckout(showtimeId, user.id, {
+        showtime: showtimeRes.data, seats: loadedSeats,
+      }) : null;
+      if (version !== requestVersion.current) return;
+      setShowtime(showtimeRes.data);
+      setSeats(loadedSeats);
+      setActiveBooking(checkout?.booking ?? null);
+      setCheckoutLoaded(true);
+      const draft = checkout?.draft;
+      setUserHoldExpiresAt(draft?.holdExpiresAt && Date.parse(draft.holdExpiresAt) > Date.now()
+        ? new Date(draft.holdExpiresAt) : null);
+      setRemainingSeconds(draft?.holdExpiresAt
+        ? Math.max(0, Math.floor((Date.parse(draft.holdExpiresAt) - Date.now()) / 1000)) : 0);
+      setSelectedSeatIds((previous) => {
+        if (checkout?.booking) return draft?.selectedSeatIds ?? [];
+        if (!silent && draft) return draft.selectedSeatIds;
+        return previous.filter((id) => loadedSeats.some((seat) => seat.id === id &&
+          (seat.status === 'AVAILABLE' || (seat.status === 'HELD' && seat.heldByUserId === user?.id))));
+      });
     } catch (err) {
-      console.error('Failed to sync seats in background:', err);
+      if (version === requestVersion.current) {
+        setCheckoutLoaded(false);
+        setError(err instanceof Error ? err.message : 'Không thể tải sơ đồ ghế.');
+      }
+    } finally {
+      fetchRunning.current = false;
+      if (version === requestVersion.current) setIsLoading(false);
     }
   };
 
-  const fetchShowtimeAndSeats = () => {
-    if (!showtimeId) return;
-    setIsLoading(true);
-    Promise.all([
-      api.getShowtimeById(showtimeId),
-      api.getShowtimeSeats(showtimeId),
-    ])
-      .then(([stRes, seatsRes]) => {
-        if (stRes.success && stRes.data) {
-          setShowtime(stRes.data);
-        }
-        if (seatsRes.success && seatsRes.data) {
-          const loadedSeats: ShowtimeSeat[] = seatsRes.data;
-          setSeats(loadedSeats);
-
-          if (user) {
-            const now = new Date();
-            const myHeld = loadedSeats.filter(
-              (s) =>
-                s.status === 'HELD' &&
-                s.heldByUserId === user.id &&
-                s.holdExpiresAt &&
-                new Date(s.holdExpiresAt) > now
-            );
-
-            if (myHeld.length > 0) {
-              const myHeldIds = myHeld.map((s) => s.id);
-              setSelectedSeatIds((prev) => (prev.length === 0 ? myHeldIds : prev));
-
-              const expires = myHeld.reduce((earliest, s) => {
-                const d = new Date(s.holdExpiresAt!);
-                return !earliest || d < earliest ? d : earliest;
-              }, null as Date | null);
-
-              if (expires) {
-                setUserHoldExpiresAt(expires);
-                setRemainingSeconds(Math.max(0, Math.floor((expires.getTime() - Date.now()) / 1000)));
-              }
-            }
-          }
-        }
-      })
-      .catch((err) => {
-        console.error('Failed to load showtime seats:', err);
-        setError('Không thể tải sơ đồ ghế cho suất chiếu này.');
-      })
-      .finally(() => setIsLoading(false));
-  };
+  const syncSeats = () => fetchShowtimeAndSeats(true);
 
   useEffect(() => {
     fetchShowtimeAndSeats();
@@ -153,6 +98,7 @@ export const SeatSelectionPage: React.FC = () => {
     window.addEventListener('focus', handleFocus);
 
     return () => {
+      requestVersion.current++;
       clearInterval(interval);
       window.removeEventListener('visibilitychange', handleFocus);
       window.removeEventListener('focus', handleFocus);
@@ -178,10 +124,9 @@ export const SeatSelectionPage: React.FC = () => {
 
       if (diff === 0) {
         setUserHoldExpiresAt(null);
-        setSelectedSeatIds([]);
-        sessionStorage.removeItem('ticketor_pending_booking_id');
-        sessionStorage.removeItem('ticketor_booking_draft');
-        setError('Đã hết thời gian bắt đầu thanh toán. Trạng thái ghế đang được cập nhật.');
+        if (!activeBooking) setSelectedSeatIds([]);
+        if (!paymentPending)
+          setError('Đã hết thời gian bắt đầu thanh toán. Trạng thái ghế đang được cập nhật.');
         fetchShowtimeAndSeats();
         clearInterval(interval);
       }
@@ -197,6 +142,10 @@ export const SeatSelectionPage: React.FC = () => {
       isHoldActive &&
       (!user || seat.heldByUserId !== user.id);
 
+    if (activeBooking) {
+      setError('Đơn đang chờ có danh sách ghế cố định. Hãy tiếp tục đơn hoặc kiểm tra kết quả thanh toán.');
+      return;
+    }
     if (seat.status === 'BOOKED') return;
 
     if (isHeldByOther) {
@@ -223,7 +172,12 @@ export const SeatSelectionPage: React.FC = () => {
   const totalAmount = selectedSeats.reduce((sum, s) => sum + Number(s.price), 0);
 
   const handleAddToCart = async () => {
-    if (selectedSeatIds.length === 0) {
+    if (actionRunning.current) return;
+    if (!checkoutLoaded) {
+      setError('Vui lòng chờ kiểm tra trạng thái giữ ghế.');
+      return;
+    }
+    if (selectedSeatIds.length === 0 && !activeBooking) {
       setError('Vui lòng chọn ít nhất 1 ghế trên sơ đồ trước khi tiếp tục.');
       return;
     }
@@ -236,8 +190,23 @@ export const SeatSelectionPage: React.FC = () => {
 
     setError(null);
     setIsHoldingSeats(true);
+    actionRunning.current = true;
+    requestVersion.current++;
 
     try {
+      // Always recover from the server before requesting a new hold.
+      const checkout = await loadCheckout(showtimeId!, user!.id);
+      if (checkout.booking && checkout.draft) {
+        saveCheckoutDraft(checkout.draft);
+        navigate(`/booking/${showtimeId}/payment`, { state: checkout.draft });
+        return;
+      }
+      if (checkout.draft && checkout.draft.selectedSeatIds.length === selectedSeatIds.length &&
+          checkout.draft.selectedSeatIds.every((id) => selectedSeatIds.includes(id))) {
+        saveCheckoutDraft(checkout.draft);
+        navigate(`/booking/${showtimeId}/payment`, { state: checkout.draft });
+        return;
+      }
       // Call backend to lock seats for 10 minutes
       const res = await api.holdSeats({
         showtimeId: showtimeId!,
@@ -287,15 +256,25 @@ export const SeatSelectionPage: React.FC = () => {
         });
       }
     } finally {
+      actionRunning.current = false;
       setIsHoldingSeats(false);
     }
   };
 
   const handleReleaseMyHold = async () => {
-    if (!showtimeId || !user) return;
+    if (!showtimeId || !user || actionRunning.current) return;
+    actionRunning.current = true;
+    requestVersion.current++;
+    setIsHoldingSeats(true);
     try {
-      const reservationId = seats.find((seat) => seat.heldByUserId === user.id && seat.reservationId)?.reservationId;
-      if (!reservationId) throw new Error('Không tìm thấy lượt giữ ghế. Vui lòng tải lại trang.');
+      const checkout = await loadCheckout(showtimeId, user.id);
+      if (checkoutStatus(checkout.booking).pendingPayment) {
+        if (checkout.draft) saveCheckoutDraft(checkout.draft);
+        navigate(`/booking/${showtimeId}/payment`, { state: checkout.draft });
+        return;
+      }
+      const reservationId = checkout.draft?.reservationId;
+      if (!reservationId) throw new Error('Lượt giữ ghế đã kết thúc. Vui lòng tải lại trạng thái.');
       const result = await api.releaseSeats({ reservationId, showtimeId, showtimeSeatIds: selectedSeatIds });
       if (!result.success) throw new Error(result.message || 'Chưa thể giải phóng ghế.');
       sessionStorage.removeItem('ticketor_pending_booking_id');
@@ -304,9 +283,12 @@ export const SeatSelectionPage: React.FC = () => {
       setUserHoldExpiresAt(null);
       setRemainingSeconds(0);
       setError(null);
-      fetchShowtimeAndSeats();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không thể giải phóng ghế.');
+    } finally {
+      actionRunning.current = false;
+      setIsHoldingSeats(false);
+      void fetchShowtimeAndSeats(true);
     }
   };
 
@@ -462,30 +444,34 @@ export const SeatSelectionPage: React.FC = () => {
       </div>
 
       {/* Active User Hold Banner (if returning from checkout) */}
-      {userHoldExpiresAt && remainingSeconds > 0 && (
+      {((userHoldExpiresAt && remainingSeconds > 0) || activeBooking) && (
         <div className="max-w-6xl mx-auto px-4 sm:px-6 mt-4">
           <div className="bg-amber-950/40 border border-amber-500/50 rounded-2xl p-3.5 flex flex-col sm:flex-row items-center justify-between gap-3 shadow-lg">
             <div className="flex items-center gap-2.5 text-xs text-amber-200">
               <Clock size={16} className="text-amber-400 animate-pulse shrink-0" />
               <span>
-                Bạn đang tạm giữ <strong className="text-[#FCFC65]">{selectedSeatIds.length} ghế</strong> cho suất chiếu này. Thời gian giữ ghế còn lại:
+                {paymentPending
+                  ? 'Đơn đang chờ kết quả thanh toán. Thời hạn tiếp tục thanh toán'
+                  : `Bạn đang tạm giữ ${selectedSeatIds.length} ghế. Thời gian bắt đầu thanh toán còn lại`}
               </span>
               <span className="font-mono font-black text-sm text-[#FCFC65] bg-black/40 px-2 py-0.5 rounded border border-amber-500/40">
-                {formattedCountdown}
+                {remainingSeconds > 0 ? formattedCountdown : 'Đang xác minh'}
               </span>
             </div>
             <div className="flex items-center gap-2">
               <button
                 onClick={handleReleaseMyHold}
+                disabled={isHoldingSeats || !checkoutLoaded || paymentPending}
                 className="text-[11px] font-semibold text-gray-300 hover:text-white px-3 py-1.5 rounded-lg border border-[#3E3E52] hover:bg-[#20202E] transition"
               >
-                Hủy giữ ghế
+                {paymentPending ? 'Đang xác minh thanh toán' : 'Hủy giữ ghế'}
               </button>
               <button
                 onClick={handleAddToCart}
+                disabled={isHoldingSeats || !checkoutLoaded}
                 className="text-[11px] font-bold text-black bg-[#FCFC65] hover:bg-[#EAEA48] px-3.5 py-1.5 rounded-lg shadow-sm transition"
               >
-                Tiếp tục thanh toán
+                {paymentPending && !checkoutStatus(activeBooking).canPay ? 'Kiểm tra thanh toán' : 'Tiếp tục thanh toán'}
               </button>
             </div>
           </div>
@@ -745,7 +731,7 @@ export const SeatSelectionPage: React.FC = () => {
             <div className="space-y-2.5 pt-2">
               <button
                 onClick={handleAddToCart}
-                disabled={selectedSeatIds.length === 0 || isHoldingSeats}
+                disabled={isHoldingSeats || !checkoutLoaded || (selectedSeatIds.length === 0 && !activeBooking)}
                 className="w-full py-3.5 rounded-xl bg-[#FCFC65] hover:bg-[#EAEA48] disabled:opacity-40 disabled:cursor-not-allowed text-[#08080C] font-bold text-xs shadow-neon transition transform active:scale-95 flex items-center justify-center gap-2"
               >
                 {isHoldingSeats ? (

@@ -97,6 +97,7 @@ export interface BookingDetail extends Booking {
     amount: number;
     method: string;
     status: string;
+    reviewRequired: boolean;
     transactionNo: string | null;
     createdAt: Date;
     updatedAt: Date;

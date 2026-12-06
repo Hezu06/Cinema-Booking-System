@@ -141,6 +141,7 @@ function mapBookingDetail(raw: RawBooking): BookingDetail {
       amount: Number(payment.amount),
       method: payment.method,
       status: payment.status,
+      reviewRequired: payment.reviewRequired,
       transactionNo: payment.transactionNo,
       createdAt: payment.createdAt,
       updatedAt: payment.updatedAt,

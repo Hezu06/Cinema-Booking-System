@@ -55,3 +55,5 @@ export const bookingQuerySchema = z.object({
 
 export type CreateBookingInput = z.infer<typeof createBookingSchema>;
 export type BookingQueryInput = z.infer<typeof bookingQuerySchema>;
+
+export const activeCheckoutQuerySchema = z.object({ showtimeId: uuidSchema });
