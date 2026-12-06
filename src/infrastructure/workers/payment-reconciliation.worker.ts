@@ -7,6 +7,18 @@ import type {
 import { prisma } from "../../data-access/prisma/client.js";
 import { PollingWorker } from "./polling-worker.js";
 
+/**
+ * How many consecutive `NOT_FOUND` answers from the gateway are required before the
+ * checkout is declared abandoned and its seats go back to inventory.
+ *
+ * Two, not one: a single `91` can be a gateway-side replication lag that would resolve
+ * on the next pass, and releasing on it would hand a paid customer's seat to someone
+ * else. Two confirmations, taken on separate scheduler passes with the normal backoff
+ * in between, are also cheap — the query only runs once the payment is past its
+ * protection window.
+ */
+const NOT_FOUND_CONFIRMATIONS_REQUIRED = 2;
+
 export class PaymentReconciliationWorker extends PollingWorker {
   constructor(
     private readonly gateway: PaymentGateway,
@@ -68,6 +80,12 @@ export class PaymentReconciliationWorker extends PollingWorker {
       } catch {
         /* Uncertain network results retain ownership. */
       }
+
+      if (result.outcome === "NOT_FOUND") {
+        await this.handleConfirmedNotFound(payment, token);
+        continue;
+      }
+
       if (result.outcome !== "UNKNOWN") {
         // The repository reloads after locking. IPN can arrive during the query.
         await this.payments.processCallback(
@@ -103,5 +121,77 @@ export class PaymentReconciliationWorker extends PollingWorker {
           });
       });
     }
+  }
+
+  /**
+   * The gateway answered `91` — definitively "no transaction for this reference".
+   *
+   * The first observation only records the fact and re-arms the payment for one more
+   * scheduled check; the release happens on the second observation, so a transient
+   * gateway lag cannot hand a paid customer's seat to someone else.
+   *
+   * `checkCount` is reset to 0 on each observation on purpose. The checkCount ladder
+   * exists to bound "could not determine" retries; a definitive 91 is not uncertainty,
+   * so counting it against that ladder would strand the payment at checkCount >= 5 and
+   * make it ineligible for the very pass that releases its seats.
+   */
+  private async handleConfirmedNotFound(
+    payment: { id: string },
+    token: string,
+  ): Promise<void> {
+    const previousConfirmations = await prisma.paymentEvent.count({
+      where: {
+        paymentId: payment.id,
+        source: "QUERY",
+        outcome: "NOT_FOUND",
+      },
+    });
+    const confirmations = previousConfirmations + 1;
+    const shouldRelease = confirmations >= NOT_FOUND_CONFIRMATIONS_REQUIRED;
+
+    const recorded = await prisma.payment.updateMany({
+      where: { id: payment.id, status: "PENDING", leaseToken: token },
+      data: {
+        leaseToken: null,
+        leaseUntil: null,
+        checkCount: 0,
+        reviewRequired: false,
+        // Never null: if the release below does not happen, the row must stay eligible
+        // for a later pass instead of becoming unreachable.
+        nextCheckAt: new Date(Date.now() + 60_000),
+      },
+    });
+    if (!recorded.count) return;
+
+    await prisma.paymentEvent.create({
+      data: {
+        paymentId: payment.id,
+        source: "QUERY",
+        outcome: "NOT_FOUND",
+      },
+    });
+
+    if (!shouldRelease) return;
+
+    // Re-take the lease: the update above cleared it so the row would be claimable.
+    const reclaimToken = randomUUID();
+    const reclaimed = await prisma.payment.updateMany({
+      where: { id: payment.id, status: "PENDING", leaseToken: null },
+      data: {
+        leaseToken: reclaimToken,
+        leaseUntil: new Date(Date.now() + 30_000),
+      },
+    });
+    if (!reclaimed.count) return;
+
+    const outcome = await this.payments.closeAbandonedPayment({
+      paymentId: payment.id,
+      leaseToken: reclaimToken,
+    });
+
+    if (outcome.released)
+      console.log(
+        `[PaymentReconciliationWorker] abandoned checkout closed: ${outcome.releasedSeatCount} seat(s) released`,
+      );
   }
 }

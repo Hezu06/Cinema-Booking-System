@@ -53,6 +53,25 @@ export type PaymentQueryResult =
       outcome: "SUCCESS" | "FINAL_FAILURE";
       data: ProcessPaymentCallbackData;
       retryable?: false | undefined;
+    }
+  /**
+   * The gateway is reachable and answered, but no transaction exists for this txnRef
+   * (VNPAY `vnp_ResponseCode = "91"`, "Không tìm thấy giao dịch yêu cầu").
+   *
+   * This is deliberately distinct from `UNKNOWN`: `UNKNOWN` means "we could not learn
+   * the answer" (timeout, circuit open, 5xx, code 99), so the reservation must be kept.
+   * `NOT_FOUND` means "the gateway says this payment was never attempted", which is the
+   * normal outcome when a customer abandons checkout, so it is the only UNKNOWN-family
+   * result that may eventually release the seats.
+   *
+   * Release is never immediate: a single 91 can reflect replication lag on the gateway
+   * side, so callers must confirm a second time before concluding.
+   */
+  | {
+      outcome: "NOT_FOUND";
+      retryable?: false | undefined;
+      responseCode?: string | undefined;
+      message?: string | undefined;
     };
 export interface PaymentGateway {
   isConfigured(): boolean;
@@ -101,4 +120,17 @@ export interface PaymentRepository {
     data: ProcessPaymentCallbackData,
     ticketCodeGenerator: (bookingCode: string, index: number) => string,
   ): Promise<PaymentCallbackResult>;
+  /**
+   * Concludes that a checkout was abandoned: the gateway confirmed twice that no
+   * transaction exists. Marks the payment FAILED, expires the booking and returns its
+   * seats to inventory, all under the showtime lock.
+   *
+   * Guarded so it can never destroy a real payment: it only acts while the payment is
+   * still PENDING and this caller holds the reconciliation lease. If a late IPN has
+   * already confirmed the booking, the payment is no longer PENDING and nothing happens.
+   */
+  closeAbandonedPayment(data: {
+    paymentId: string;
+    leaseToken: string;
+  }): Promise<{ released: boolean; releasedSeatCount: number }>;
 }
