@@ -99,20 +99,23 @@ export const CheckoutPage: React.FC = () => {
         saveCheckoutDraft(checkout.draft);
 
         /**
-         * Rebuild the transfer panel from the server, not from local state.
+         * Sync the visible route with whatever attempt is actually pending.
          *
-         * `virtualPayment` was only ever set when a payment was created in this tab, so
-         * returning to the page (reload, back button, or "continue payment" from the booking
-         * list) showed "đang chờ" with no account details — the virtual account lives in the
-         * database and the checkout response already carries it. Seeding from the response
-         * makes the panel appear whenever a transfer is genuinely pending.
+         * Seeding only the transfer case left the opposite bug: a booking with a pending
+         * VNPAY payment still rendered the two-way selector, so the customer could pick
+         * "bank transfer" on a booking the server considers a VNPAY checkout — and got a
+         * transfer panel with no account number, because that payment has none. The channel
+         * now follows the pending payment, and the selector hides while one exists.
          */
-        const pendingSePay = checkout.booking?.payments?.find(
-          (payment) => payment.status === 'PENDING' && payment.method === 'SEPAY',
+        const pendingAny = checkout.booking?.payments?.find(
+          (payment) => payment.status === 'PENDING',
         );
-        if (pendingSePay) {
+        if (pendingAny?.method === 'SEPAY') {
           setChannel('SEPAY');
-          setVirtualPayment(pendingSePay as unknown as Payment);
+          setVirtualPayment(pendingAny as unknown as Payment);
+        } else if (pendingAny) {
+          setChannel('VNPAY');
+          setVirtualPayment(null);
         }
 
         setRestoring(false);

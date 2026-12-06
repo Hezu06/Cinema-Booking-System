@@ -152,8 +152,40 @@ export class PrismaPaymentRepository implements PaymentRepository {
       if (!booking.reservationId || !owned || owned !== booking.bookingSeats.length)
         throw new ConflictError("Đơn không còn giữ đủ ghế");
 
+      /**
+       * Reuse only an attempt that belongs to this provider.
+       *
+       * A booking may already have a PENDING VNPAY payment — the customer started down the
+       * card route, came back, and chose transfer instead. Reusing that row would attach a
+       * virtual account to a VNPAY payment: `mapPayment` then reports `virtualAccount: null`
+       * (correct for VNPAY), so the transfer panel renders with nothing to pay into, while
+       * the provider sees a SePay order pointing at a VNPAY payment. The customer ends up
+       * unable to complete either route.
+       *
+       * A pending payment from the other provider is closed first, so this booking has
+       * exactly one live attempt at a time.
+       */
+      const pendingFromOtherProvider = await tx.payment.findFirst({
+        where: {
+          bookingId: booking.id,
+          status: "PENDING",
+          method: { not: "SEPAY" },
+        },
+      });
+      if (pendingFromOtherProvider)
+        await tx.payment.update({
+          where: { id: pendingFromOtherProvider.id },
+          data: {
+            status: "FAILED",
+            leaseToken: null,
+            leaseUntil: null,
+            nextCheckAt: null,
+            reviewRequired: false,
+          },
+        });
+
       const existing = await tx.payment.findFirst({
-        where: { bookingId: booking.id, status: "PENDING" },
+        where: { bookingId: booking.id, status: "PENDING", method: "SEPAY" },
         include: paymentInclude,
       });
       if (existing) {
@@ -315,8 +347,33 @@ export class PrismaPaymentRepository implements PaymentRepository {
         owned !== booking.bookingSeats.length
       )
         throw new ConflictError("Đơn không còn giữ đủ ghế");
+      /**
+       * Same provider-scoping as the SePay path: a pending attempt created for the other
+       * provider must not be reused and handed a VNPAY checkout URL. Switching routes is a
+       * normal thing for a customer to do, so the previous attempt is closed and a fresh one
+       * is created for this provider.
+       */
+      const pendingTransfer = await tx.payment.findFirst({
+        where: {
+          bookingId: booking.id,
+          status: "PENDING",
+          method: "SEPAY",
+        },
+      });
+      if (pendingTransfer)
+        await tx.payment.update({
+          where: { id: pendingTransfer.id },
+          data: {
+            status: "FAILED",
+            leaseToken: null,
+            leaseUntil: null,
+            nextCheckAt: null,
+            reviewRequired: false,
+          },
+        });
+
       let payment = await tx.payment.findFirst({
-        where: { bookingId: booking.id, status: "PENDING" },
+        where: { bookingId: booking.id, status: "PENDING", method: "VNPAY" },
         include: paymentInclude,
       });
       if (payment && (payment.checkoutBank ?? "") !== bank)
