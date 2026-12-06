@@ -1,54 +1,68 @@
 import { prisma } from "../prisma/client.js";
+import { lockShowtime, seatOwnershipTransactionOptions } from "./seat-ownership-lock.js";
 
 interface ExpirationScope {
   bookingId?: string;
   userId?: string;
 }
 
-/**
- * Lazily closes abandoned bookings. This keeps the API consistent even when a
- * customer closes the VNPAY page and no failure return is opened in the browser.
- */
+/** Candidate discovery is only a hint. Re-read expiry/ownership under the mutex. */
 export async function expireStaleBookings(scope: ExpirationScope = {}): Promise<void> {
-  const now = new Date();
-  const staleBookings = await prisma.booking.findMany({
-    where: {
-      status: "PENDING",
-      expiresAt: { lte: now },
-      ...(scope.bookingId ? { id: scope.bookingId } : {}),
-      ...(scope.userId ? { userId: scope.userId } : {}),
-    },
-    select: {
-      id: true,
-      userId: true,
-      bookingSeats: { select: { showtimeSeatId: true } },
-    },
+  const filter = {
+    status: "PENDING" as const,
+    expiresAt: { lte: new Date() },
+    ...(scope.bookingId ? { id: scope.bookingId } : {}),
+    ...(scope.userId ? { userId: scope.userId } : {}),
+  };
+  const candidates = await prisma.booking.findMany({
+    where: filter, select: { showtimeId: true }, distinct: ["showtimeId"],
   });
-
-  if (staleBookings.length === 0) return;
-
-  await prisma.$transaction(async (tx) => {
-    for (const booking of staleBookings) {
-      const expired = await tx.booking.updateMany({
-        where: { id: booking.id, status: "PENDING", expiresAt: { lte: now } },
-        data: { status: "EXPIRED" },
+  // One parent per transaction: no cross-showtime lock-order cycle.
+  for (const { showtimeId } of candidates) {
+    await prisma.$transaction(async (tx) => {
+      if (!await lockShowtime(tx, showtimeId)) return;
+      const now = new Date();
+      const staleBookings = await tx.booking.findMany({
+        where: { ...filter, showtimeId, expiresAt: { lte: now } },
+        select: { id: true, userId: true, bookingSeats: { select: { showtimeSeatId: true } } },
       });
-      if (expired.count === 0) continue;
+      for (const booking of staleBookings) {
+        const expired = await tx.booking.updateMany({
+          where: { id: booking.id, status: "PENDING", expiresAt: { lte: now } },
+          data: { status: "EXPIRED" },
+        });
+        if (expired.count === 0) continue;
+        await tx.payment.updateMany({
+          where: { bookingId: booking.id, status: "PENDING" }, data: { status: "EXPIRED" },
+        });
+        await tx.showtimeSeat.updateMany({
+          where: {
+            id: { in: booking.bookingSeats.map((seat) => seat.showtimeSeatId) },
+            status: "HELD", heldByUserId: booking.userId, holdExpiresAt: { lte: now },
+          },
+          data: { status: "AVAILABLE", heldByUserId: null, holdExpiresAt: null },
+        });
+      }
+    }, seatOwnershipTransactionOptions);
+  }
+}
 
-      await tx.payment.updateMany({
-        where: { bookingId: booking.id, status: "PENDING" },
-        data: { status: "EXPIRED" },
-      });
-
-      await tx.showtimeSeat.updateMany({
-        where: {
-          id: { in: booking.bookingSeats.map((seat) => seat.showtimeSeatId) },
-          status: "HELD",
-          heldByUserId: booking.userId,
-          holdExpiresAt: { lte: now },
-        },
+/** Shared by the seat map and worker; never release from a stale candidate read. */
+export async function releaseExpiredSeatHolds(showtimeId?: string): Promise<number> {
+  const candidates = showtimeId ? [{ showtimeId }] : await prisma.showtimeSeat.findMany({
+    where: { status: "HELD", holdExpiresAt: { lte: new Date() } },
+    select: { showtimeId: true }, distinct: ["showtimeId"],
+  });
+  let count = 0;
+  for (const candidate of candidates) {
+    count += await prisma.$transaction(async (tx) => {
+      if (!await lockShowtime(tx, candidate.showtimeId)) return 0;
+      const released = await tx.showtimeSeat.updateMany({
+        where: { showtimeId: candidate.showtimeId, status: "HELD", holdExpiresAt: { lte: new Date() } },
         data: { status: "AVAILABLE", heldByUserId: null, holdExpiresAt: null },
       });
-    }
-  }, { maxWait: 10_000, timeout: 30_000 });
+      return released.count;
+    }, seatOwnershipTransactionOptions);
+  }
+  return count;
 }

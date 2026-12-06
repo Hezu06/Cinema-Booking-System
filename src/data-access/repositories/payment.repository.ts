@@ -8,6 +8,7 @@ import type {
   ProcessPaymentCallbackData,
 } from "../../business/interfaces/payment.interface.js";
 import type { PaymentView, RefundView } from "../../business/models/payment.model.js";
+import { lockBookingShowtime, seatOwnershipTransactionOptions } from "./seat-ownership-lock.js";
 import { expireStaleBookings } from "./booking-expiration.js";
 
 const paymentInclude = { refund: true } as const;
@@ -76,6 +77,12 @@ export class PrismaPaymentRepository implements PaymentRepository {
     ticketCodeGenerator: (bookingCode: string, index: number) => string,
   ): Promise<PaymentCallbackResult> {
     return prisma.$transaction(async (tx) => {
+      const context = await tx.payment.findUnique({
+        where: { txnRef: data.txnRef }, select: { bookingId: true },
+      });
+      if (!context || !await lockBookingShowtime(tx, context.bookingId)) {
+        return { rspCode: "01", message: "Order not found" };
+      }
       const payment = await tx.payment.findUnique({
         where: { txnRef: data.txnRef },
         include: { booking: { include: { bookingSeats: true } }, refund: true },
@@ -111,7 +118,9 @@ export class PrismaPaymentRepository implements PaymentRepository {
 
           const ids = payment.booking.bookingSeats.map((seat) => seat.showtimeSeatId);
           await tx.showtimeSeat.updateMany({
-            where: { id: { in: ids }, status: "HELD", heldByUserId: payment.booking.userId },
+            where: {
+              id: { in: ids }, status: "HELD", heldByUserId: payment.booking.userId,
+            },
             data: { status: "AVAILABLE", heldByUserId: null, holdExpiresAt: null },
           });
         }
@@ -157,22 +166,30 @@ export class PrismaPaymentRepository implements PaymentRepository {
         }
 
         const seatIds = payment.booking.bookingSeats.map((seat) => seat.showtimeSeatId);
-        const booked = await tx.showtimeSeat.updateMany({
-          where: {
-            id: { in: seatIds },
-            status: "HELD",
-            heldByUserId: payment.booking.userId,
-            holdExpiresAt: { gt: new Date() },
-          },
-          data: { status: "BOOKED", heldByUserId: null, holdExpiresAt: null },
-        });
+        const claimWhere = {
+          id: { in: seatIds },
+          status: "HELD" as const,
+          heldByUserId: payment.booking.userId,
+          holdExpiresAt: { gt: new Date() },
+        };
+        // Preflight under the showtime lock: never book a subset and then
+        // release unrelated owners while compensating for a partial claim.
+        const eligible = await tx.showtimeSeat.count({ where: claimWhere });
+        const booked = eligible === seatIds.length
+          ? await tx.showtimeSeat.updateMany({
+              where: claimWhere,
+              data: { status: "BOOKED", heldByUserId: null, holdExpiresAt: null },
+            })
+          : { count: 0 };
         if (booked.count !== seatIds.length) {
           // The gateway reports success after the local seat hold expired. Keep
           // the system consistent by closing the booking and recording an
           // immediate full simulated refund.
           await tx.booking.update({ where: { id: payment.bookingId }, data: { status: "EXPIRED" } });
           await tx.showtimeSeat.updateMany({
-            where: { id: { in: seatIds } },
+            where: {
+              id: { in: seatIds }, status: "HELD", heldByUserId: payment.booking.userId,
+            },
             data: { status: "AVAILABLE", heldByUserId: null, holdExpiresAt: null },
           });
           await tx.payment.update({
@@ -217,6 +234,6 @@ export class PrismaPaymentRepository implements PaymentRepository {
       const updated = await tx.payment.findUnique({ where: { id: payment.id }, include: paymentInclude });
       if (!updated) return { rspCode: "01", message: "Order not found" };
       return { rspCode: "00", message: "Confirm success", payment: mapPayment(updated), newlyConfirmed: true };
-    }, { maxWait: 10_000, timeout: 30_000 });
+    }, seatOwnershipTransactionOptions);
   }
 }

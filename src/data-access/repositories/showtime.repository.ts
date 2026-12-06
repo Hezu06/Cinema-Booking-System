@@ -1,3 +1,5 @@
+import { lockShowtime, seatOwnershipTransactionOptions } from "./seat-ownership-lock.js";
+import { releaseExpiredSeatHolds } from "./booking-expiration.js";
 import { prisma } from "../prisma/client.js";
 import type {
   CreateShowtimeData,
@@ -86,20 +88,7 @@ export class PrismaShowtimeRepository implements ShowtimeRepository {
   }
 
   async findSeats(showtimeId: string): Promise<ShowtimeSeatView[]> {
-    const now = new Date();
-    // Opportunistically release expired held seats for this showtime
-    await prisma.showtimeSeat.updateMany({
-      where: {
-        showtimeId,
-        status: "HELD",
-        holdExpiresAt: { lte: now },
-      },
-      data: {
-        status: "AVAILABLE",
-        heldByUserId: null,
-        holdExpiresAt: null,
-      },
-    });
+    await releaseExpiredSeatHolds(showtimeId);
 
     const seats = await prisma.showtimeSeat.findMany({
       where: { showtimeId, seat: { active: true } },
@@ -149,11 +138,11 @@ export class PrismaShowtimeRepository implements ShowtimeRepository {
   }
 
   async update(id: string, data: UpdateShowtimeData): Promise<Showtime | null> {
-    const current = await prisma.showtime.findUnique({ where: { id } });
-    if (!current) return null;
-
     try {
       const updated = await prisma.$transaction(async (transaction) => {
+        if (!await lockShowtime(transaction, id)) return null;
+        const current = await transaction.showtime.findUnique({ where: { id } });
+        if (!current) return null;
         const result = await transaction.showtime.update({
           where: { id },
           data: {
@@ -206,8 +195,8 @@ export class PrismaShowtimeRepository implements ShowtimeRepository {
           });
         }
         return result;
-      });
-      return mapShowtime(updated);
+      }, seatOwnershipTransactionOptions);
+      return updated ? mapShowtime(updated) : null;
     } catch (error) {
       if (isPrismaErrorWithCode(error, "P2025")) return null;
       if (isPrismaErrorWithCode(error, "P2003")) {
@@ -218,11 +207,12 @@ export class PrismaShowtimeRepository implements ShowtimeRepository {
   }
 
   async delete(id: string): Promise<Showtime | null> {
-    const showtime = await prisma.showtime.findUnique({ where: { id } });
-    if (!showtime) return null;
     try {
-      const deleted = await prisma.showtime.delete({ where: { id } });
-      return mapShowtime(deleted);
+      const deleted = await prisma.$transaction(async (tx) => {
+        if (!await lockShowtime(tx, id)) return null;
+        return tx.showtime.delete({ where: { id } });
+      }, seatOwnershipTransactionOptions);
+      return deleted ? mapShowtime(deleted) : null;
     } catch (error) {
       if (isPrismaErrorWithCode(error, "P2025")) return null;
       if (isPrismaErrorWithCode(error, "P2003")) {

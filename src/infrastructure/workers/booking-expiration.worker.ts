@@ -1,5 +1,4 @@
-import { expireStaleBookings } from "../../data-access/repositories/booking-expiration.js";
-import { prisma } from "../../data-access/prisma/client.js";
+import { expireStaleBookings, releaseExpiredSeatHolds } from "../../data-access/repositories/booking-expiration.js";
 
 export interface SweepResult {
   expiredBookingsSwept: boolean;
@@ -30,24 +29,12 @@ export class BookingExpirationWorker {
   }
 
   async runOnce(): Promise<SweepResult> {
-    const now = new Date();
     await expireStaleBookings();
-
-    const releasedOrphans = await prisma.showtimeSeat.updateMany({
-      where: {
-        status: "HELD",
-        holdExpiresAt: { lte: now },
-      },
-      data: {
-        status: "AVAILABLE",
-        heldByUserId: null,
-        holdExpiresAt: null,
-      },
-    });
+    const orphanedSeatsReleased = await releaseExpiredSeatHolds();
 
     return {
       expiredBookingsSwept: true,
-      orphanedSeatsReleased: releasedOrphans.count,
+      orphanedSeatsReleased,
     };
   }
 

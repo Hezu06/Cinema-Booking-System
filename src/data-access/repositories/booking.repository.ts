@@ -14,6 +14,7 @@ import type {
   BookingStatus,
   TicketStatus,
 } from "../../business/models/booking.model.js";
+import { lockShowtime, lockBookingShowtime, seatOwnershipTransactionOptions } from "./seat-ownership-lock.js";
 import { expireStaleBookings } from "./booking-expiration.js";
 
 const bookingInclude = {
@@ -161,6 +162,9 @@ export class PrismaBookingRepository implements BookingRepository {
   ): Promise<BookingDetail> {
     const raw = await prisma.$transaction(
       async (tx) => {
+        if (!await lockShowtime(tx, data.showtimeId)) {
+          throw new NotFoundError("Suất chiếu không tồn tại trong hệ thống");
+        }
         // 1. Verify showtime exists and is SCHEDULED
         const showtime = await tx.showtime.findUnique({
           where: { id: data.showtimeId },
@@ -170,7 +174,7 @@ export class PrismaBookingRepository implements BookingRepository {
         if (new Date() >= showtime.startTime) throw new ConflictError("Suất chiếu đã bắt đầu hoặc đã qua, không thể thao tác");
 
         // 2. Query requested showtime seats (supports either ShowtimeSeat ID or physical Seat ID)
-        let showtimeSeats = await tx.showtimeSeat.findMany({
+        const showtimeSeats = await tx.showtimeSeat.findMany({
           where: {
             OR: [
               { id: { in: data.showtimeSeatIds } },
@@ -184,18 +188,6 @@ export class PrismaBookingRepository implements BookingRepository {
         if (showtimeSeats.length !== data.showtimeSeatIds.length) {
           throw new NotFoundError("Một hoặc nhiều ghế được chọn không tồn tại trong suất chiếu này");
         }
-
-        // Lock the selected seat rows until this transaction finishes. This
-        // prevents two concurrent requests from both creating an active
-        // booking, while still preserving BookingSeat rows from cancelled
-        // bookings as historical records.
-        for (const seatId of showtimeSeats.map((seat) => seat.id).sort()) {
-          await tx.$queryRaw`SELECT id FROM showtime_seats WHERE id = ${seatId} FOR UPDATE`;
-        }
-        showtimeSeats = await tx.showtimeSeat.findMany({
-          where: { id: { in: showtimeSeats.map((seat) => seat.id) } },
-          include: { seat: true },
-        });
 
         const now = new Date();
 
@@ -290,10 +282,7 @@ export class PrismaBookingRepository implements BookingRepository {
         if (!result) throw new ConflictError("Không thể khởi tạo đơn đặt vé");
         return result;
       },
-      {
-        maxWait: 10000,
-        timeout: 30000,
-      },
+      seatOwnershipTransactionOptions,
     );
 
     return mapBookingDetail(raw);
@@ -302,14 +291,16 @@ export class PrismaBookingRepository implements BookingRepository {
   async holdSeats(data: HoldSeatsData, expiresAt: Date): Promise<HoldSeatsResult> {
     return prisma.$transaction(
       async (tx) => {
-        const now = new Date();
-
+        if (!await lockShowtime(tx, data.showtimeId)) {
+          throw new NotFoundError("Suất chiếu không tồn tại trong hệ thống");
+        }
         // 1. Verify showtime exists and is SCHEDULED
         const showtime = await tx.showtime.findUnique({
           where: { id: data.showtimeId },
         });
         if (!showtime) throw new NotFoundError("Suất chiếu không tồn tại trong hệ thống");
         if (showtime.status !== "SCHEDULED") throw new ConflictError("Suất chiếu này hiện không mở để đặt vé");
+        const now = new Date();
         if (now >= showtime.startTime) throw new ConflictError("Suất chiếu đã bắt đầu hoặc đã qua, không thể thao tác");
 
         // 2. Query requested showtime seats
@@ -392,15 +383,13 @@ export class PrismaBookingRepository implements BookingRepository {
           expiresInSeconds: Math.max(0, Math.floor((expiresAt.getTime() - Date.now()) / 1000)),
         };
       },
-      {
-        maxWait: 10000,
-        timeout: 25000,
-      },
+      seatOwnershipTransactionOptions,
     );
   }
 
   async releaseSeats(data: ReleaseSeatsData): Promise<number> {
     return prisma.$transaction(async (tx) => {
+      if (!await lockShowtime(tx, data.showtimeId)) return 0;
       const heldSeats = await tx.showtimeSeat.findMany({
         where: {
           showtimeId: data.showtimeId,
@@ -467,7 +456,7 @@ export class PrismaBookingRepository implements BookingRepository {
         },
       });
       return result.count;
-    }, { maxWait: 10_000, timeout: 25_000 });
+    }, seatOwnershipTransactionOptions);
   }
 
   async findById(id: string): Promise<BookingDetail | null> {
@@ -510,6 +499,7 @@ export class PrismaBookingRepository implements BookingRepository {
   async cancel(id: string, reason?: string): Promise<BookingDetail | null> {
     const raw = await prisma.$transaction(
       async (tx) => {
+        if (!await lockBookingShowtime(tx, id)) return null;
         const current = await tx.booking.findUnique({
           where: { id },
           include: {
@@ -575,7 +565,12 @@ export class PrismaBookingRepository implements BookingRepository {
         // Release seats back to AVAILABLE
         const showtimeSeatIds = current.bookingSeats.map((bs) => bs.showtimeSeatId);
         await tx.showtimeSeat.updateMany({
-          where: { id: { in: showtimeSeatIds } },
+          where: {
+            id: { in: showtimeSeatIds },
+            ...(current.status === "CONFIRMED"
+              ? { status: "BOOKED" as const }
+              : { status: "HELD" as const, heldByUserId: current.userId }),
+          },
           data: {
             status: "AVAILABLE",
             heldByUserId: null,
@@ -588,10 +583,7 @@ export class PrismaBookingRepository implements BookingRepository {
           include: bookingInclude,
         });
       },
-      {
-        maxWait: 10000,
-        timeout: 25000,
-      },
+      seatOwnershipTransactionOptions,
     );
 
     return raw ? mapBookingDetail(raw) : null;
