@@ -108,9 +108,18 @@ export const CheckoutPage: React.FC = () => {
       }
     };
     void restore();
+    /**
+     * Re-check while the customer is on this page, slowly.
+     *
+     * Each pass costs three requests (showtime, seats, active checkout). At the previous
+     * 3.5s cadence that was ~51 requests per minute, which exhausts the server's
+     * 300-per-15-minutes budget in about six minutes — the page would throttle itself into
+     * a 429 while the customer was still choosing how to pay. Thirty seconds is frequent
+     * enough for a seat map, and confirmation of a transfer arrives by webhook anyway.
+     */
     const timer = setInterval(() => {
       if (document.visibilityState === 'visible') void restore();
-    }, 3500);
+    }, 30_000);
     window.addEventListener('focus', restore);
     return () => {
       disposed = true;
@@ -142,48 +151,70 @@ export const CheckoutPage: React.FC = () => {
   const handleReturnToSeats = async () => {
     const bookingId = virtualPayment?.bookingId || knownBookingId.current;
     const targetShowtime = routeShowtimeId || showtimeIdRef.current;
+    const leave = () => navigate(targetShowtime ? `/booking/${targetShowtime}` : '/');
 
-    if (bookingId && (virtualPayment || status.pendingPayment)) {
-      setIsSubmitting(true);
-      try {
-        const result = await api.cancelSepayCheckout(bookingId);
-        const outcome = result.data?.outcome;
+    /**
+     * Only the transfer route can be cancelled from here.
+     *
+     * A VNPAY payment is a redirect in progress: the customer may be part-way through a
+     * card authorisation, and there is no local call that can retract it. Cancelling is
+     * also not ours to decide — leaving is enough, and the seats are released by the
+     * protection deadline if nothing completes. Calling the cancel endpoint here would just
+     * fail with "chỉ hủy được lượt thanh toán chuyển khoản" on every click, which is what
+     * turned the button into a request loop.
+     */
+    const hasPendingTransfer =
+      virtualPayment !== null ||
+      activeBooking?.payments?.some(
+        (payment) => payment.status === 'PENDING' && payment.method === 'SEPAY',
+      );
 
-        if (outcome === 'ALREADY_PAID') {
-          sessionStorage.removeItem('ticketor_booking_draft');
-          sessionStorage.removeItem('ticketor_pending_booking_id');
-          setError(result.message || 'Đã nhận được thanh toán');
-          navigate(`/ticket/${bookingId}`);
-          return;
-        }
-
-        if (outcome === 'UNVERIFIABLE') {
-          // Keeping the seats is the safe outcome; stay so the customer can retry or wait.
-          setError(
-            result.message ||
-              'Chưa xác minh được thanh toán. Ghế vẫn được giữ để tránh huỷ nhầm giao dịch đã chuyển tiền.',
-          );
-          return;
-        }
-
-        sessionStorage.removeItem('ticketor_booking_draft');
-        sessionStorage.removeItem('ticketor_pending_booking_id');
-        setVirtualPayment(null);
-        setActiveBooking(null);
-        knownBookingId.current = null;
-      } catch (err) {
-        // Cancellation itself failed; report it rather than silently navigating away, so the
-        // customer knows their seats may still be held.
-        setError(
-          err instanceof Error ? err.message : 'Không huỷ được đơn. Vui lòng thử lại.',
-        );
-        return;
-      } finally {
-        setIsSubmitting(false);
-      }
+    if (!bookingId || !hasPendingTransfer) {
+      leave();
+      return;
     }
 
-    navigate(targetShowtime ? `/booking/${targetShowtime}` : '/');
+    if (actionRunning.current) return;
+    actionRunning.current = true;
+    setIsSubmitting(true);
+    setError(null);
+    try {
+      const result = await api.cancelSepayCheckout(bookingId);
+      const outcome = result.data?.outcome;
+
+      if (outcome === 'ALREADY_PAID') {
+        sessionStorage.removeItem('ticketor_booking_draft');
+        sessionStorage.removeItem('ticketor_pending_booking_id');
+        setError(result.message || 'Đã nhận được thanh toán');
+        navigate(`/ticket/${bookingId}`);
+        return;
+      }
+
+      if (outcome === 'UNVERIFIABLE') {
+        // Keeping the seats is the safe outcome; stay so the customer can retry or wait.
+        setError(
+          result.message ||
+            'Chưa xác minh được thanh toán. Ghế vẫn được giữ để tránh huỷ nhầm giao dịch đã chuyển tiền.',
+        );
+        return;
+      }
+
+      sessionStorage.removeItem('ticketor_booking_draft');
+      sessionStorage.removeItem('ticketor_pending_booking_id');
+      setVirtualPayment(null);
+      setActiveBooking(null);
+      knownBookingId.current = null;
+      leave();
+    } catch (err) {
+      // Cancellation itself failed; report it rather than silently navigating away, so the
+      // customer knows their seats may still be held.
+      setError(
+        err instanceof Error ? err.message : 'Không huỷ được đơn. Vui lòng thử lại.',
+      );
+    } finally {
+      actionRunning.current = false;
+      setIsSubmitting(false);
+    }
   };
 
   if (!bookingDraft || (!user && !authLoading)) {

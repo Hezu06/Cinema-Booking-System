@@ -31,10 +31,16 @@ export const PaymentResultPage: React.FC = () => {
         const latest = (txnRef ? paymentRes.data?.find((attempt) => attempt.txnRef === txnRef) : paymentRes.data?.[0]) ?? null;
         setPayment(latest);
         const done = !!bookingRes.data && (bookingRes.data.status !== 'PENDING' || (!!latest && latest.status !== 'PENDING'));
-        if (!done && attempts < 15) timer = setTimeout(check, 2000);
+        /**
+         * Back off between checks. Each attempt costs two requests, and the server allows
+         * 300 per 15 minutes: polling every 2s would spend 30 requests in a minute on one
+         * page. Confirmation is pushed by the provider's webhook, so a slower poll costs the
+         * customer a few seconds of latency and keeps the quota for actual work.
+         */
+        if (!done && attempts < 10) timer = setTimeout(check, 5000);
         else setChecking(false);
       } catch {
-        if (attempts < 15) timer = setTimeout(check, 2000);
+        if (attempts < 10) timer = setTimeout(check, 5000);
         else setChecking(false);
       }
     };
@@ -103,6 +109,22 @@ export const PaymentResultPage: React.FC = () => {
               className="px-5 py-3 rounded-xl bg-brand-primary text-black font-bold text-sm hover:opacity-90 transition-opacity"
             >
               Chọn lại ghế
+            </Link>
+          )}
+          {/**
+           * While still waiting, offer the checkout that owns this payment.
+           *
+           * "Booking history" alone is not enough here: it lists orders, but the details the
+           * customer needs — the virtual account to transfer to, the countdown, the retry
+           * action — live on the checkout screen. Sending them to a list they have to search
+           * through was the reason a pending order looked missing.
+           */}
+          {!success && !failed && showtimeId && (
+            <Link
+              to={`/booking/${showtimeId}/payment`}
+              className="px-5 py-3 rounded-xl bg-brand-primary text-black font-bold text-sm hover:opacity-90 transition-opacity"
+            >
+              Tiếp tục thanh toán
             </Link>
           )}
           <Link
