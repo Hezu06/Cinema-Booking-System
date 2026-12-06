@@ -17,6 +17,12 @@ import { errorHandler } from "./api/middlewares/error.middleware.js";
 import { gatekeeperMiddleware } from "./api/middlewares/gatekeeper.middleware.js";
 import { globalLimiter } from "./api/middlewares/rate-limit.middleware.js";
 import { throttlingMiddleware } from "./api/middlewares/throttling.middleware.js";
+import {
+  dependencyHealthHandler,
+  livenessHandler,
+  readinessHandler,
+} from "./api/controllers/health.controller.js";
+import { internalHealthGuard } from "./api/middlewares/internal-health.middleware.js";
 
 const app = express();
 
@@ -50,16 +56,19 @@ app.use(express.urlencoded({ extended: true, limit: "2mb" }));
 setupSwagger(app);
 
 // Health check endpoint (exempt from Gatekeeper secret, Rate Limiting, and Throttling)
-app.get("/health", (_request, response) => {
-  return response.status(200).json({
-    success: true,
-    message: "Cinema Booking System API is running",
-  });
-});
+app.get("/health", livenessHandler);
+app.get("/health/ready", readinessHandler);
 
 // Master Ingress Pipeline:
 // L1 Ingress: Gatekeeper (Header sanitization, internal secret validation, IP normalization)
 app.use(gatekeeperMiddleware);
+
+// Operational metrics are protected separately and never trigger partner API calls.
+app.get(
+  "/internal/health/dependencies",
+  internalHealthGuard,
+  dependencyHealthHandler,
+);
 
 // L2 Ingress: Tiered Rate Limiting (Hard drop 429 via Redis Store)
 app.use(globalLimiter);
