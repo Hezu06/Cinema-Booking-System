@@ -15,6 +15,7 @@ export interface CircuitBreakerOptions<TArgs extends any[] = any[], TResult = an
   resetTimeoutMs?: number | undefined;
   volumeThreshold?: number | undefined;
   rollingWindowMs?: number | undefined;
+  halfOpenMaxCalls?: number | undefined;
   enabled?: boolean | undefined;
   fallback?: ((...args: TArgs) => Promise<TResult> | TResult) | undefined;
 }
@@ -29,6 +30,8 @@ export interface CircuitBreakerMetrics {
   timedOutCalls: number;
   fallbackCalls: number;
   rejectedCalls: number;
+  halfOpenCallsInFlight: number;
+  halfOpenMaxCalls: number;
   consecutiveFailures: number;
   lastStateChange: Date;
   lastFailureTime: Date | null;
@@ -75,6 +78,7 @@ export class CircuitBreaker<TArgs extends any[] = any[], TResult = any> extends 
   private readonly resetTimeoutMs: number;
   private readonly volumeThreshold: number;
   private readonly rollingWindowMs: number;
+  private readonly halfOpenMaxCalls: number;
   private enabled: boolean;
   private readonly fallback?: ((...args: TArgs) => Promise<TResult> | TResult) | undefined;
 
@@ -90,6 +94,7 @@ export class CircuitBreaker<TArgs extends any[] = any[], TResult = any> extends 
   private timedOutCalls = 0;
   private fallbackCalls = 0;
   private rejectedCalls = 0;
+  private halfOpenCallsInFlight = 0;
 
   private callHistory: CallRecord[] = [];
   private nextAttemptTimeout: NodeJS.Timeout | null = null;
@@ -102,6 +107,14 @@ export class CircuitBreaker<TArgs extends any[] = any[], TResult = any> extends 
     this.resetTimeoutMs = options.resetTimeoutMs ?? Number(process.env.CIRCUIT_BREAKER_RESET_TIMEOUT ?? 10000);
     this.volumeThreshold = options.volumeThreshold ?? Number(process.env.CIRCUIT_BREAKER_VOLUME_THRESHOLD ?? 5);
     this.rollingWindowMs = options.rollingWindowMs ?? 10000;
+    const configuredHalfOpenMaxCalls = Number(
+      options.halfOpenMaxCalls ??
+        process.env.CIRCUIT_BREAKER_HALF_OPEN_MAX_CALLS ??
+        1,
+    );
+    this.halfOpenMaxCalls = Number.isFinite(configuredHalfOpenMaxCalls)
+      ? Math.max(1, Math.floor(configuredHalfOpenMaxCalls))
+      : 1;
     this.enabled = options.enabled ?? (process.env.CIRCUIT_BREAKER_ENABLED !== "false");
     if (options.fallback) {
       this.fallback = options.fallback;
@@ -131,6 +144,8 @@ export class CircuitBreaker<TArgs extends any[] = any[], TResult = any> extends 
       timedOutCalls: this.timedOutCalls,
       fallbackCalls: this.fallbackCalls,
       rejectedCalls: this.rejectedCalls,
+      halfOpenCallsInFlight: this.halfOpenCallsInFlight,
+      halfOpenMaxCalls: this.halfOpenMaxCalls,
       consecutiveFailures: this.consecutiveFailures,
       lastStateChange: this.lastStateChange,
       lastFailureTime: this.lastFailureTime,
@@ -170,6 +185,26 @@ export class CircuitBreaker<TArgs extends any[] = any[], TResult = any> extends 
       }
     }
 
+    // Admit only a bounded number of recovery probes. Without this guard, every
+    // request arriving just after resetTimeout could hit the recovering provider.
+    let admittedHalfOpenProbe = false;
+    if (this.state === CircuitState.HALF_OPEN) {
+      if (this.halfOpenCallsInFlight >= this.halfOpenMaxCalls) {
+        this.rejectedCalls++;
+        this.emit("reject", this.name);
+        return this.handleFallback(
+          new CircuitBreakerError(
+            this.name,
+            this.state,
+            `Circuit breaker [${this.name}] is HALF_OPEN and its recovery probe limit is reached.`,
+          ),
+          ...args,
+        );
+      }
+      this.halfOpenCallsInFlight++;
+      admittedHalfOpenProbe = true;
+    }
+
     try {
       const result = await this.executeWithTimeout(fn, ...args);
       this.onSuccess();
@@ -177,6 +212,10 @@ export class CircuitBreaker<TArgs extends any[] = any[], TResult = any> extends 
     } catch (error) {
       this.onFailure(error);
       return this.handleFallback(error, ...args);
+    } finally {
+      if (admittedHalfOpenProbe) {
+        this.halfOpenCallsInFlight = Math.max(0, this.halfOpenCallsInFlight - 1);
+      }
     }
   }
 
@@ -262,6 +301,9 @@ export class CircuitBreaker<TArgs extends any[] = any[], TResult = any> extends 
     if (this.state === nextState) return;
     const previousState = this.state;
     this.state = nextState;
+    if (nextState !== CircuitState.HALF_OPEN) {
+      this.halfOpenCallsInFlight = 0;
+    }
     this.lastStateChange = new Date();
 
     if (this.nextAttemptTimeout) {
@@ -299,6 +341,7 @@ export class CircuitBreaker<TArgs extends any[] = any[], TResult = any> extends 
     this.state = CircuitState.CLOSED;
     this.consecutiveFailures = 0;
     this.callHistory = [];
+    this.halfOpenCallsInFlight = 0;
     this.lastStateChange = new Date();
     if (this.nextAttemptTimeout) {
       clearTimeout(this.nextAttemptTimeout);

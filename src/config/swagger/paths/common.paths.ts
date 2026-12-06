@@ -23,4 +23,14 @@ export const commonPaths = {
       },
     },
   },
+  "/health/ready": {
+    get: {
+      tags: ["Health"],
+      summary: "Kiểm tra DB và Redis trước khi nhận lưu lượng",
+      responses: {
+        200: { description: "Các dependency bắt buộc đã sẵn sàng" },
+        503: { description: "Ít nhất một dependency bắt buộc chưa sẵn sàng" },
+      },
+    },
+  },
 };

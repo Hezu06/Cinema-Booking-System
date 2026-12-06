@@ -116,17 +116,20 @@ const ITERATIONS = positiveInteger(
 const WARMUP_ITERATIONS = positiveInteger(process.env.PAYMENT_BENCHMARK_WARMUP, 3);
 const SLOW_RESPONSE_MS = positiveInteger(process.env.PAYMENT_MOCK_SLOW_RESPONSE_MS, 300);
 
-process.env.VNPAY_QUERY_TIMEOUT_MS ??= "150";
-process.env.VNPAY_QUERY_MAX_ATTEMPTS ??= "3";
-process.env.VNPAY_QUERY_RETRY_BASE_MS ??= "1";
-process.env.VNPAY_QUERY_RETRY_MAX_MS ??= "4";
-process.env.VNPAY_QUERY_TOTAL_DEADLINE_MS ??= "500";
+// Keep profiles deterministic regardless of the developer's .env. G0 represents
+// the pre-resilience baseline (one call and no short timeout); G1/G2 add bounded
+// timeout + retry, while only G2 enables the circuit breaker.
+process.env.VNPAY_QUERY_TIMEOUT_MS = PROFILE === "G0" ? "1000" : "150";
+process.env.VNPAY_QUERY_MAX_ATTEMPTS = PROFILE === "G0" ? "1" : "3";
+process.env.VNPAY_QUERY_RETRY_BASE_MS = "1";
+process.env.VNPAY_QUERY_RETRY_MAX_MS = "4";
+process.env.VNPAY_QUERY_TOTAL_DEADLINE_MS = PROFILE === "G0" ? "1200" : "500";
 process.env.VNPAY_BREAKER_ENABLED = PROFILE === "G2" ? "true" : "false";
-process.env.VNPAY_BREAKER_TIMEOUT_MS ??= "550";
-process.env.VNPAY_BREAKER_ERROR_THRESHOLD ??= "50";
-process.env.VNPAY_BREAKER_RESET_TIMEOUT_MS ??= "80";
-process.env.VNPAY_BREAKER_VOLUME_THRESHOLD ??= "3";
-process.env.VNPAY_BREAKER_ROLLING_WINDOW_MS ??= "1000";
+process.env.VNPAY_BREAKER_TIMEOUT_MS = "1250";
+process.env.VNPAY_BREAKER_ERROR_THRESHOLD = "50";
+process.env.VNPAY_BREAKER_RESET_TIMEOUT_MS = "80";
+process.env.VNPAY_BREAKER_VOLUME_THRESHOLD = "3";
+process.env.VNPAY_BREAKER_ROLLING_WINDOW_MS = "1000";
 
 function positiveInteger(value: string | undefined, fallback: number): number {
   const parsed = Number(value ?? fallback);

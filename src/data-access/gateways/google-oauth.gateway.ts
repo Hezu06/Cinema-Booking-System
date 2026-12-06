@@ -14,11 +14,14 @@ interface GoogleTokenInfoResponse {
 
 export class GoogleOAuthGateway implements GoogleOAuthVerifier {
   public readonly breaker: CircuitBreaker<[string], GoogleAuthPayload>;
+  private readonly requestTimeoutMs: number;
 
   constructor(options?: Partial<CircuitBreakerOptions<[string], GoogleAuthPayload>>) {
+    this.requestTimeoutMs =
+      options?.timeoutMs ?? Number(process.env.CIRCUIT_BREAKER_TIMEOUT ?? 3000);
     this.breaker = new CircuitBreaker<[string], GoogleAuthPayload>({
       name: "GoogleOAuthGateway",
-      timeoutMs: options?.timeoutMs ?? Number(process.env.CIRCUIT_BREAKER_TIMEOUT ?? 3000),
+      timeoutMs: this.requestTimeoutMs,
       errorThresholdPercentage: options?.errorThresholdPercentage ?? Number(process.env.CIRCUIT_BREAKER_ERROR_THRESHOLD ?? 50),
       resetTimeoutMs: options?.resetTimeoutMs ?? Number(process.env.CIRCUIT_BREAKER_RESET_TIMEOUT ?? 10000),
       volumeThreshold: options?.volumeThreshold ?? Number(process.env.CIRCUIT_BREAKER_VOLUME_THRESHOLD ?? 5),
@@ -52,15 +55,18 @@ export class GoogleOAuthGateway implements GoogleOAuthVerifier {
     const customEndpoint = process.env.GOOGLE_OAUTH_URL?.trim();
 
     let res: globalThis.Response;
+    const signal = AbortSignal.timeout(this.requestTimeoutMs);
     if (customEndpoint) {
-      res = await fetch(`${customEndpoint}?id_token=${encodeURIComponent(idToken)}`);
+      res = await fetch(`${customEndpoint}?id_token=${encodeURIComponent(idToken)}`, { signal });
     } else if (isJwt) {
       res = await fetch(
-        `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`
+        `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`,
+        { signal },
       );
     } else {
       res = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
         headers: { Authorization: `Bearer ${idToken}` },
+        signal,
       });
     }
 
