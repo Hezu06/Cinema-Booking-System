@@ -65,9 +65,20 @@ export function createThrottlingMiddleware(customOptions?: Partial<ThrottlingOpt
         ? Number(process.env.THROTTLING_QUEUE_TIMEOUT)
         : 2000),
     isExempt: customOptions?.isExempt ?? ((req: Request) => {
-      // CRITICAL EXEMPTION: Payment webhooks and health checks must NEVER be throttled!
+      /**
+       * Payment notifications and health checks must never be throttled.
+       *
+       * A dropped payment callback is not a lost request, it is a wrong payment state: the
+       * provider sees a failure, retries against a system that is shedding load, and the
+       * customer's booking stays unconfirmed while their money has already moved. Both
+       * providers are listed because the account is mid-migration from VNPAY to SePay.
+       */
       const path = req.path.toLowerCase();
-      return path.startsWith("/api/payments/vnpay") || path.startsWith("/health");
+      return (
+        path.startsWith("/api/payments/vnpay") ||
+        path.startsWith("/api/payments/sepay") ||
+        path.startsWith("/health")
+      );
     }),
   };
 

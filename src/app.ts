@@ -1,4 +1,4 @@
-import express from "express";
+import express, { type Request } from "express";
 import helmet from "helmet";
 import cors from "cors";
 
@@ -30,7 +30,21 @@ app.use(
 );
 
 app.use(cors());
-app.use(express.json({ limit: "2mb" }));
+/**
+ * Retain the raw bytes of JSON bodies.
+ *
+ * SePay signs `${timestamp}.${rawBody}`, so verification must run against exactly what
+ * arrived. Re-serialising the parsed object changes whitespace and key order, which would
+ * make every signature check fail. Only the webhook route reads this field.
+ */
+app.use(
+  express.json({
+    limit: "2mb",
+    verify: (request, _response, buffer) => {
+      (request as Request & { rawBody?: Buffer }).rawBody = buffer;
+    },
+  }),
+);
 app.use(express.urlencoded({ extended: true, limit: "2mb" }));
 
 setupSwagger(app);

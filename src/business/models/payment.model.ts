@@ -29,12 +29,19 @@ export interface RefundView {
   updatedAt: Date;
 }
 
+export const PaymentMethod = {
+  VNPAY: "VNPAY",
+  SEPAY: "SEPAY",
+} as const;
+
+export type PaymentMethod = typeof PaymentMethod[keyof typeof PaymentMethod];
+
 export interface PaymentView {
   id: string;
   bookingId: string;
   txnRef: string;
   amount: number;
-  method: "VNPAY";
+  method: PaymentMethod;
   status: PaymentStatus;
   transactionNo: string | null;
   bankCode: string | null;
@@ -43,5 +50,15 @@ export interface PaymentView {
   payDate: Date | null;
   createdAt: Date;
   updatedAt: Date;
+  /**
+   * Virtual-account details for SePay payments: the customer transfers money to this
+   * account, so the checkout page must display them. Null for VNPAY.
+   */
+  virtualAccount?: {
+    orderCode: string | null;
+    accountNumber: string | null;
+    bank: string | null;
+    holder: string | null;
+  } | null;
   refund?: RefundView | null;
 }
