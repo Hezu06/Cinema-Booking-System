@@ -133,7 +133,13 @@ export class Container {
 
   // 5. Background Workers
   readonly outboxWorker: OutboxWorker;
+  /**
+   * One reconciler per provider. They must stay separate: each holds its own gateway, and
+   * a worker querying rows belonging to the other provider would ask the wrong API and
+   * mislabel the result.
+   */
   readonly paymentReconciliationWorker: PaymentReconciliationWorker;
+  readonly sepayReconciliationWorker: PaymentReconciliationWorker;
   readonly bookingExpirationWorker: BookingExpirationWorker;
 
   constructor(overrides: ContainerOverrides = {}) {
@@ -216,7 +222,16 @@ export class Container {
     this.paymentController = new PaymentController(this.paymentService);
 
     this.outboxWorker = new OutboxWorker(this.bookingRepository, this.emailGateway);
-    this.paymentReconciliationWorker = new PaymentReconciliationWorker(this.vnpayGateway, this.paymentRepository);
+    this.paymentReconciliationWorker = new PaymentReconciliationWorker(
+      "VNPAY",
+      this.vnpayGateway,
+      this.paymentRepository,
+    );
+    this.sepayReconciliationWorker = new PaymentReconciliationWorker(
+      "SEPAY",
+      this.sepayGateway,
+      this.paymentRepository,
+    );
 
     // 5. Initialize Background Workers
     this.bookingExpirationWorker =

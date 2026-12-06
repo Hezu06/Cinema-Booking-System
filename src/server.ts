@@ -11,6 +11,7 @@ const server = app.listen(PORT, () => {
   container.bookingExpirationWorker.start();
   container.outboxWorker.start();
   container.paymentReconciliationWorker.start();
+  container.sepayReconciliationWorker.start();
 });
 
 const gracefulShutdown = (signal: string) => {
@@ -19,6 +20,7 @@ const gracefulShutdown = (signal: string) => {
     container.bookingExpirationWorker.stop(),
     container.outboxWorker.stop(),
     container.paymentReconciliationWorker.stop(),
+    container.sepayReconciliationWorker.stop(),
   ]);
   server.close(async () => {
     try {

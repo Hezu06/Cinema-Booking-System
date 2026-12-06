@@ -22,8 +22,22 @@ const NOT_FOUND_CONFIRMATIONS_REQUIRED = 2;
 /** VNPAY QueryDR code for "no transaction exists for this reference". */
 const TRANSACTION_NOT_FOUND_RESPONSE_CODE = "91";
 
+/** The provider whose payments this worker is allowed to reconcile. */
+export type ReconcilableProvider = "VNPAY" | "SEPAY";
+
 export class PaymentReconciliationWorker extends PollingWorker {
+  /**
+   * @param provider which provider's payments this instance reconciles
+   *
+   * Each worker is bound to exactly one provider and filters its queries by `method`.
+   * Without that filter a worker holding the VNPAY gateway would also pick up SePay rows
+   * and query them with the wrong provider: VNPAY answers with its own error codes, the
+   * worker records an "unknown" result, burns the attempt budget and parks the row in
+   * manual review — so a legitimate SePay payment would never be reconciled and its seats
+   * would be released later by expiration instead of by a provider-confirmed outcome.
+   */
   constructor(
+    private readonly provider: ReconcilableProvider,
     private readonly gateway: PaymentGateway,
     private readonly payments: PaymentRepository,
     intervalMs = 30_000,
@@ -34,6 +48,7 @@ export class PaymentReconciliationWorker extends PollingWorker {
     const now = new Date();
     await prisma.payment.updateMany({
       where: {
+        method: this.provider,
         status: "PENDING",
         checkCount: { gte: 5 },
         leaseUntil: { lte: now },
@@ -47,6 +62,7 @@ export class PaymentReconciliationWorker extends PollingWorker {
     });
     const due = await prisma.payment.findMany({
       where: {
+        method: this.provider,
         status: "PENDING",
         reviewRequired: false,
         nextCheckAt: { lte: now },
@@ -72,16 +88,32 @@ export class PaymentReconciliationWorker extends PollingWorker {
         },
       });
       if (!claimed.count) continue;
+      /**
+       * Query with the reference the provider actually knows.
+       *
+       * VNPAY echoes our internal `txnRef` back, so that is what QueryDR expects. SePay
+       * only ever saw the 15-character `sepayOrderCode`, and looking it up by `txnRef`
+       * would return "not found" — which, for a provider whose absence-of-order is a
+       * definitive answer, could release a paid customer's seats.
+       */
+      const providerRef =
+        this.provider === "SEPAY" ? payment.sepayOrderCode : payment.txnRef;
       let result: PaymentQueryResult = { outcome: "UNKNOWN" };
-      try {
-        if (this.gateway.queryPayment)
-          result = await this.gateway.queryPayment({
-            txnRef: payment.txnRef,
-            amount: Number(payment.amount),
-            createdAt: payment.createdAt,
-          });
-      } catch {
-        /* Uncertain network results retain ownership. */
+      if (!providerRef) {
+        // Nothing to ask the provider about; leave the row for manual review rather than
+        // guessing an outcome from a reference the provider never issued.
+        result = { outcome: "UNKNOWN", retryable: false };
+      } else {
+        try {
+          if (this.gateway.queryPayment)
+            result = await this.gateway.queryPayment({
+              txnRef: providerRef,
+              amount: Number(payment.amount),
+              createdAt: payment.createdAt,
+            });
+        } catch {
+          /* Uncertain network results retain ownership. */
+        }
       }
 
       if (result.outcome === "NOT_FOUND") {
