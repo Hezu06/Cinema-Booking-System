@@ -214,6 +214,7 @@ enum TicketStatus {
 
 enum PaymentMethod {
   VNPAY
+  SEPAY
 }
 
 enum PaymentStatus {
@@ -315,6 +316,15 @@ model Payment {
   reviewRequired Boolean        @default(false) @map("review_required")
   leaseToken     String?        @map("lease_token")
   leaseUntil     DateTime?      @map("lease_until")
+
+  // SePay virtual-account fields (null for VNPAY payments).
+  // `txnRef` stays the internal reference; `sepayOrderCode` is what the provider
+  // accepts (max 15 chars) and `virtualAccountNumber` is what the customer transfers to.
+  sepayOrderCode        String? @unique @map("sepay_order_code")
+  virtualAccountNumber  String? @map("virtual_account_number")
+  virtualAccountBank    String? @map("virtual_account_bank")
+  virtualAccountHolder  String? @map("virtual_account_holder")
+
   events         PaymentEvent[]
   checkoutKeys   CheckoutKey[]
 

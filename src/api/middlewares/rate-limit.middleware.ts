@@ -55,6 +55,26 @@ interface LimiterConfig {
   prefix: string;
   message: string;
   keyGenerator?: (req: Request) => string;
+  /** Requests this predicate accepts are not counted and never rejected. */
+  skip?: (req: Request) => boolean;
+}
+
+/**
+ * Provider notifications must never be rate limited.
+ *
+ * Both providers deliver payment results this way and retry on failure. A 429 here means
+ * the customer's payment is never applied on our side even though the money moved, and
+ * the retries arrive faster than the limiter resets, so the two systems stay out of sync.
+ * Signature verification (VNPAY HMAC / SePay HMAC over the raw body) is what actually
+ * protects these endpoints, so removing the quota does not remove authentication.
+ */
+function isPaymentNotification(req: Request): boolean {
+  const path = req.path.toLowerCase();
+  return (
+    path === "/api/payments/vnpay/ipn" ||
+    path === "/api/payments/vnpay/return" ||
+    path === "/api/payments/sepay/webhook"
+  );
 }
 
 function buildRateLimiter(config: LimiterConfig) {
@@ -67,6 +87,7 @@ function buildRateLimiter(config: LimiterConfig) {
     legacyHeaders: false,
     handler: rateLimitResponseHandler,
     message: config.message,
+    ...(config.skip ? { skip: config.skip } : {}),
     ...(store ? { store } : {}),
     ...(config.keyGenerator ? { keyGenerator: config.keyGenerator } : {}),
   });
@@ -81,6 +102,7 @@ export const globalLimiter = buildRateLimiter({
   windowMs: 15 * 60 * 1000,
   limit: 300,
   prefix: "rl:global:",
+  skip: isPaymentNotification,
   message:
     "Hệ thống ghi nhận quá nhiều yêu cầu từ địa chỉ IP này. Vui lòng thử lại sau 15 phút.",
 });

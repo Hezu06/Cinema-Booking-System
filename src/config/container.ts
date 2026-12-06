@@ -32,6 +32,7 @@ import { BrevoEmailGateway } from "../data-access/gateways/email.gateway.js";
 import { GoogleOAuthGateway } from "../data-access/gateways/google-oauth.gateway.js";
 import { TmdbGateway } from "../data-access/gateways/tmdb.gateway.js";
 import { VnpayGateway } from "../data-access/gateways/vnpay.gateway.js";
+import { SepayGateway } from "../data-access/gateways/sepay.gateway.js";
 import { RedisCacheService } from "../infrastructure/cache/redis-cache.service.js";
 
 // 3. Application Services
@@ -71,6 +72,7 @@ export interface ContainerOverrides {
   googleOAuthGateway?: GoogleOAuthVerifier;
   tmdbGateway?: ExternalMovieGateway;
   vnpayGateway?: PaymentGateway;
+  sepayGateway?: SepayGateway;
   cacheService?: CacheService;
 
   // Services
@@ -106,6 +108,7 @@ export class Container {
   readonly googleOAuthGateway: GoogleOAuthVerifier;
   readonly tmdbGateway: ExternalMovieGateway;
   readonly vnpayGateway: PaymentGateway;
+  readonly sepayGateway: SepayGateway;
   readonly cacheService: CacheService;
 
   // 3. Application Services
@@ -149,6 +152,7 @@ export class Container {
     this.googleOAuthGateway = overrides.googleOAuthGateway ?? new GoogleOAuthGateway();
     this.tmdbGateway = overrides.tmdbGateway ?? new TmdbGateway();
     this.vnpayGateway = overrides.vnpayGateway ?? new VnpayGateway();
+    this.sepayGateway = overrides.sepayGateway ?? new SepayGateway();
     this.cacheService = overrides.cacheService ?? new RedisCacheService();
 
     // 3. Initialize Services (injecting repositories, gateways, and cache)
@@ -196,6 +200,7 @@ export class Container {
       new PaymentService(
         this.paymentRepository,
         this.vnpayGateway,
+        this.sepayGateway,
         this.bookingRepository,
         this.emailGateway,
       );

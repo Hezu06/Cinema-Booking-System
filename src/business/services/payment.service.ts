@@ -13,6 +13,12 @@ import {
   BadRequestError,
 } from "../../shared/errors/index.js";
 import { parseVnpayDate } from "../utils/vnpay-date.util.js";
+import { randomUUID } from "node:crypto";
+import {
+  SEPAY_ORDER_CODE_MAX_LENGTH,
+  type SepayGateway,
+  type SepayWebhookBody,
+} from "../../data-access/gateways/sepay.gateway.js";
 
 export class PaymentService {
   // Keep constructor compatibility for existing container overrides. Automatic
@@ -20,6 +26,7 @@ export class PaymentService {
   constructor(
     private readonly paymentRepository: PaymentRepository,
     private readonly paymentGateway: PaymentGateway,
+    private readonly sepayGateway: SepayGateway,
     _bookingRepository?: BookingRepository,
     _emailService?: EmailService,
   ) {}
@@ -49,6 +56,102 @@ export class PaymentService {
         }),
     );
   }
+
+  /**
+   * Creates a SePay virtual-account payment and returns the account the customer must
+   * transfer to.
+   *
+   * Two phases by necessity: the payment row is created inside the showtime lock, then
+   * the provider call runs *outside* it. Holding a database lock across an external HTTP
+   * request would stall every other booking for that showtime, and a slow provider would
+   * become a stalled checkout for everyone.
+   *
+   * A provider failure (not configured, network, 5xx) is surfaced as a service error so
+   * the customer is told to retry, instead of being shown a blank payment page.
+   */
+  async createSepayVirtualAccount(
+    userId: string,
+    bookingId: string,
+    idempotencyKey: string | undefined,
+  ): Promise<{ payment: PaymentView }> {
+    if (!idempotencyKey || !/^[A-Za-z0-9_-]{8,100}$/.test(idempotencyKey))
+      throw new BadRequestError("Cần Idempotency-Key từ 8 đến 100 ký tự");
+    if (!this.sepayGateway.isConfigured())
+      throw new ServiceUnavailableError("SePay chưa được cấu hình");
+
+    // Provider-facing code: unique per attempt and within SePay's 15-character limit.
+    const orderCode = `CBS${Date.now().toString(36).toUpperCase().slice(-9)}${String(
+      Math.floor(Math.random() * 100),
+    ).padStart(2, "0")}`.slice(0, SEPAY_ORDER_CODE_MAX_LENGTH);
+
+    const { payment, needsProviderAccount } =
+      await this.paymentRepository.createOrReuseVirtualAccountCheckout({
+        userId,
+        bookingId,
+        key: idempotencyKey,
+        txnRef: `PAY${randomUUID().replaceAll("-", "").toUpperCase()}`,
+        orderCode,
+      });
+
+    if (!needsProviderAccount) return { payment };
+
+    const created = await this.sepayGateway.createVirtualAccount({
+      orderCode: payment.virtualAccount?.orderCode ?? orderCode,
+      amount: payment.amount,
+    });
+
+    if (!created.ok)
+      throw new ServiceUnavailableError(
+        `Không tạo được tài khoản thanh toán SePay (${created.reason}). Vui lòng thử lại.`,
+      );
+
+    const updated = await this.paymentRepository.attachVirtualAccount({
+      paymentId: payment.id,
+      orderCode: created.account.orderCode,
+      accountNumber: created.account.virtualAccountNumber,
+      bank: created.account.bankName,
+      holder: created.account.virtualAccountHolder,
+    });
+
+    return { payment: updated };
+  }
+
+  /**
+   * Verifies a SePay webhook signature.
+   *
+   * Exposed through the service so the controller does not need the concrete gateway:
+   * the route must reject unauthenticated calls before any domain logic runs.
+   */
+  verifySepayWebhook(input: {
+    rawBody: Buffer;
+    signature: string | undefined;
+    timestamp: string | undefined;
+  }): boolean {
+    return this.sepayGateway.verifyWebhookSignature(input);
+  }
+
+  /**
+   * Handles an authenticated SePay webhook.
+   *
+   * Returns whether this was an order payment we recognised. The route answers 200 either
+   * way: SePay retries on non-200, so a transfer unrelated to our orders must not trigger
+   * an endless retry loop.
+   */
+  async handleSepayTransfer(body: SepayWebhookBody): Promise<{
+    handled: boolean;
+    message: string;
+  }> {
+    const transfer = this.sepayGateway.parseTransfer(body);
+    if (!transfer) return { handled: false, message: "Not an incoming transfer" };
+
+    const result = await this.paymentRepository.processCallback(
+      { ...transfer, source: "IPN" },
+      (code, index) => `${code}-${index + 1}`,
+    );
+
+    return { handled: result.rspCode === "00", message: result.message };
+  }
+
   async getBookingPayments(
     userId: string,
     role: string,

@@ -8,3 +8,11 @@ export const createVnpayPaymentSchema = z.object({
 export const paymentBookingParamSchema = z.object({
   bookingId: z.string().uuid("bookingId must be a valid UUID"),
 });
+
+/**
+ * Creating a SePay virtual account needs only the booking: the provider decides the bank
+ * and account number, so unlike VNPAY there is no bank selection to validate.
+ */
+export const createSepayPaymentSchema = z.object({
+  bookingId: z.string().uuid("bookingId must be a valid UUID"),
+});

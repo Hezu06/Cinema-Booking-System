@@ -114,6 +114,25 @@ export interface PaymentRepository {
       expiresAt: Date,
     ) => string,
   ): Promise<{ payment: PaymentView; paymentUrl: string }>;
+  /**
+   * Creates or reuses a SePay virtual-account checkout. Unlike the VNPAY flow there is no
+   * redirect URL: the provider issues an account number the customer transfers to, so the
+   * caller must follow up with `attachVirtualAccount` when `needsProviderAccount` is true.
+   */
+  createOrReuseVirtualAccountCheckout(input: {
+    userId: string;
+    bookingId: string;
+    key: string;
+    txnRef: string;
+    orderCode: string;
+  }): Promise<{ payment: PaymentView; needsProviderAccount: boolean }>;
+  attachVirtualAccount(input: {
+    paymentId: string;
+    orderCode: string;
+    accountNumber: string;
+    bank: string;
+    holder: string;
+  }): Promise<PaymentView>;
   findByTxnRef(txnRef: string): Promise<PaymentView | null>;
   findByBookingId(bookingId: string): Promise<PaymentView[]>;
   processCallback(

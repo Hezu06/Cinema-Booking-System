@@ -65,4 +65,48 @@ export class PaymentController {
 
     return response.redirect(redirectUrl.toString());
   });
+  /**
+   * Creates a SePay virtual account for a booking.
+   *
+   * Returns the account details rather than a redirect URL: the customer transfers money
+   * to that account, so the client renders it and polls (or waits) for confirmation.
+   */
+  createSepayPayment = asyncHandler(async (request: Request, response: Response) => {
+    const user = (request as AuthenticatedRequest).user;
+    const data = await this.paymentService.createSepayVirtualAccount(
+      user.userId,
+      request.body.bookingId,
+      request.get("Idempotency-Key"),
+    );
+    return response.status(201).json({
+      success: true,
+      message: "SePay virtual account created",
+      data,
+    });
+  });
+
+  /**
+   * Receives SePay transfer notifications.
+   *
+   * Authentication is the HMAC signature over the raw body, so the body must not be
+   * re-serialised. Always answers 200 once the signature checks out: SePay retries
+   * non-2xx responses, and a transfer that is merely not ours must not be retried.
+   */
+  sepayWebhook = asyncHandler(async (request: Request, response: Response) => {
+    const rawBody = (request as Request & { rawBody?: Buffer }).rawBody;
+    const signature = request.get("x-sepay-signature") ?? undefined;
+    const timestamp = request.get("x-sepay-timestamp") ?? undefined;
+
+    if (!rawBody || !signature || !timestamp) {
+      return response.status(401).json({ success: false, message: "Missing signature" });
+    }
+    if (!this.paymentService.verifySepayWebhook({ rawBody, signature, timestamp })) {
+      return response.status(401).json({ success: false, message: "Invalid signature" });
+    }
+
+    const result = await this.paymentService.handleSepayTransfer(
+      request.body as Record<string, never>,
+    );
+    return response.status(200).json({ success: true, message: result.message });
+  });
 }

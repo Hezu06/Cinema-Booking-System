@@ -52,6 +52,16 @@ function mapPayment(raw: RawPayment): PaymentView {
     payDate: raw.payDate,
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
+    // Only expose VA details for SePay rows; VNPAY payments have none.
+    virtualAccount:
+      raw.method === "SEPAY"
+        ? {
+            orderCode: raw.sepayOrderCode,
+            accountNumber: raw.virtualAccountNumber,
+            bank: raw.virtualAccountBank,
+            holder: raw.virtualAccountHolder,
+          }
+        : null,
     refund: raw.refund
       ? { ...raw.refund, amount: Number(raw.refund.amount) }
       : null,
@@ -74,6 +84,170 @@ export class PrismaPaymentRepository implements PaymentRepository {
           expiresAt: row.expiresAt,
         }
       : null;
+  }
+
+  /**
+   * Creates (or reuses) a SePay virtual-account payment for a booking.
+   *
+   * Mirrors `createOrReuseCheckout`, but the provider needs its own 15-character order
+   * code, so the caller supplies both the internal `txnRef` and the provider-facing
+   * `orderCode`. The VA details are written back once SePay has issued them.
+   *
+   * Validity checks run under the showtime lock so a booking cannot be paid twice or
+   * lose its seats while the account is being created.
+   */
+  async createOrReuseVirtualAccountCheckout(input: {
+    userId: string;
+    bookingId: string;
+    key: string;
+    txnRef: string;
+    orderCode: string;
+  }): Promise<{
+    payment: PaymentView;
+    needsProviderAccount: boolean;
+  }> {
+    const context = await prisma.booking.findUnique({
+      where: { id: input.bookingId },
+      select: { showtimeId: true },
+    });
+    if (!context) throw new NotFoundError("Booking không tồn tại");
+
+    return withShowtimeLock(context.showtimeId, async (tx) => {
+      const booking = await tx.booking.findUniqueOrThrow({
+        where: { id: input.bookingId },
+        include: { bookingSeats: true, showtime: true },
+      });
+      if (booking.userId !== input.userId)
+        throw new ForbiddenError("Bạn không có quyền thanh toán đơn này");
+
+      // Replay of the same idempotency key: return what already exists.
+      const previous = await tx.checkoutKey.findUnique({
+        where: { bookingId_key: { bookingId: booking.id, key: input.key } },
+        include: { payment: { include: paymentInclude } },
+      });
+      if (previous)
+        return {
+          payment: mapPayment(previous.payment),
+          needsProviderAccount: !previous.payment.virtualAccountNumber,
+        };
+
+      const now = new Date();
+      if (
+        booking.status !== "PENDING" ||
+        !booking.expiresAt ||
+        booking.expiresAt <= now ||
+        booking.showtime.startTime <= now ||
+        booking.showtime.status !== "SCHEDULED"
+      )
+        throw new ConflictError("Đơn không còn trong thời gian bắt đầu thanh toán");
+
+      const owned = await tx.showtimeSeat.count({
+        where: {
+          ownerBookingId: booking.id,
+          reservationId: booking.reservationId,
+          status: "HELD",
+          holdExpiresAt: { gt: now },
+        },
+      });
+      if (!booking.reservationId || !owned || owned !== booking.bookingSeats.length)
+        throw new ConflictError("Đơn không còn giữ đủ ghế");
+
+      const existing = await tx.payment.findFirst({
+        where: { bookingId: booking.id, status: "PENDING" },
+        include: paymentInclude,
+      });
+      if (existing) {
+        // Another attempt is already pending; reuse it rather than opening a second VA.
+        await tx.checkoutKey.create({
+          data: {
+            bookingId: booking.id,
+            key: input.key,
+            fingerprint: createHash("sha256")
+              .update(JSON.stringify([booking.id, "SEPAY"]))
+              .digest("hex"),
+            paymentId: existing.id,
+          },
+        });
+        return {
+          payment: mapPayment(existing),
+          needsProviderAccount: !existing.virtualAccountNumber,
+        };
+      }
+
+      const protectUntil = new Date(
+        Math.min(
+          booking.expiresAt.getTime() + 120_000,
+          booking.showtime.startTime.getTime(),
+        ),
+      );
+
+      const payment = await tx.payment.create({
+        data: {
+          bookingId: booking.id,
+          txnRef: input.txnRef,
+          sepayOrderCode: input.orderCode,
+          amount: booking.totalAmount,
+          method: "SEPAY",
+          checkoutBank: "SEPAY",
+          protectUntil,
+          nextCheckAt: protectUntil,
+        },
+        include: paymentInclude,
+      });
+
+      await tx.checkoutKey.create({
+        data: {
+          bookingId: booking.id,
+          key: input.key,
+          fingerprint: createHash("sha256")
+            .update(JSON.stringify([booking.id, "SEPAY"]))
+            .digest("hex"),
+          paymentId: payment.id,
+        },
+      });
+
+      await tx.showtimeSeat.updateMany({
+        where: { ownerBookingId: booking.id, status: "HELD" },
+        data: { holdExpiresAt: protectUntil },
+      });
+
+      await tx.paymentEvent.create({
+        data: {
+          paymentId: payment.id,
+          source: "CHECKOUT",
+          outcome: "CREATED",
+        },
+      });
+
+      return { payment: mapPayment(payment), needsProviderAccount: true };
+    });
+  }
+
+  /**
+   * Stores the virtual account SePay issued for a payment.
+   *
+   * Kept separate from creation because the provider call must happen outside the
+   * database transaction: holding a showtime lock across an external HTTP request would
+   * stall every other booking for that showtime.
+   */
+  async attachVirtualAccount(input: {
+    paymentId: string;
+    orderCode: string;
+    accountNumber: string;
+    bank: string;
+    holder: string;
+  }): Promise<PaymentView> {
+    const updated = await prisma.payment.update({
+      where: { id: input.paymentId },
+      data: {
+        sepayOrderCode: input.orderCode,
+        virtualAccountNumber: input.accountNumber,
+        virtualAccountBank: input.bank,
+        virtualAccountHolder: input.holder,
+      },
+      include: paymentInclude,
+    });
+    return mapPayment(updated);
   }
 
   async createOrReuseCheckout(
@@ -224,14 +398,27 @@ export class PrismaPaymentRepository implements PaymentRepository {
     data: ProcessPaymentCallbackData,
     ticketCodeGenerator: (code: string, index: number) => string,
   ): Promise<PaymentCallbackResult> {
-    const context = await prisma.payment.findUnique({
-      where: { txnRef: data.txnRef },
-      select: { booking: { select: { showtimeId: true } } },
-    });
+    /**
+     * Resolve by internal reference first, then by the provider-facing order code.
+     *
+     * VNPAY echoes our `txnRef` back, so the first lookup always hits. SePay instead
+     * echoes the 15-character `order_code` it was given, which is a different value, so
+     * without the fallback every VA webhook would be reported as "Order not found" and
+     * the payment would never be confirmed.
+     */
+    const context =
+      (await prisma.payment.findUnique({
+        where: { txnRef: data.txnRef },
+        select: { booking: { select: { showtimeId: true } }, id: true },
+      })) ??
+      (await prisma.payment.findUnique({
+        where: { sepayOrderCode: data.txnRef },
+        select: { booking: { select: { showtimeId: true } }, id: true },
+      }));
     if (!context) return { rspCode: "01", message: "Order not found" };
     return withShowtimeLock(context.booking.showtimeId, async (tx) => {
       const payment = await tx.payment.findUniqueOrThrow({
-        where: { txnRef: data.txnRef },
+        where: { id: context.id },
         include: {
           ...paymentInclude,
           booking: { include: { bookingSeats: true, showtime: true } },
@@ -249,8 +436,18 @@ export class PrismaPaymentRepository implements PaymentRepository {
           payment.leaseUntil <= new Date())
       )
         return { rspCode: "02", message: "Stale reconciliation lease" };
+      /**
+       * Success and failure are read from the provider's own vocabulary.
+       *
+       * VNPAY reports success as responseCode 00 + transactionStatus 00. SePay has no such
+       * status: a completed transfer is simply "money arrived", which the gateway layer
+       * normalises to responseCode 00 + transactionStatus "PAID". Checking only for "00"
+       * would silently downgrade every SePay payment to "retained for reconciliation" —
+       * the money arrives, the booking never confirms.
+       */
       const success =
-        data.responseCode === "00" && data.transactionStatus === "00";
+        data.responseCode === "00" &&
+        (data.transactionStatus === "00" || data.transactionStatus === "PAID");
       const failure =
         data.transactionStatus === "02" && data.responseCode !== "07";
       if (

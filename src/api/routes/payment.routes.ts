@@ -3,6 +3,7 @@ import { container } from "../../config/container.js";
 import { authMiddleware } from "../middlewares/auth.middleware.js";
 import { validateRequest } from "../middlewares/validate.middleware.js";
 import {
+  createSepayPaymentSchema,
   createVnpayPaymentSchema,
   paymentBookingParamSchema,
 } from "../validators/payment.validator.js";
@@ -19,6 +20,21 @@ paymentRouter.post(
   validateRequest({ body: createVnpayPaymentSchema }),
   container.paymentController.createVnpayPayment,
 );
+
+// SePay virtual-account flow.
+//
+// The webhook is public: SePay calls it directly, and authenticity comes from the HMAC
+// signature over the raw body (verified in the controller). It must stay unauthenticated
+// because SePay has no JWT, but it must never be exempt from signature checking.
+paymentRouter.post("/sepay/webhook", container.paymentController.sepayWebhook);
+
+paymentRouter.post(
+  "/sepay/create",
+  authMiddleware,
+  validateRequest({ body: createSepayPaymentSchema }),
+  container.paymentController.createSepayPayment,
+);
+
 paymentRouter.get(
   "/booking/:bookingId",
   authMiddleware,
