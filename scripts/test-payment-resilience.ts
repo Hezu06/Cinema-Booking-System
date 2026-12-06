@@ -121,7 +121,7 @@ process.env.VNPAY_QUERY_MAX_ATTEMPTS ??= "3";
 process.env.VNPAY_QUERY_RETRY_BASE_MS ??= "1";
 process.env.VNPAY_QUERY_RETRY_MAX_MS ??= "4";
 process.env.VNPAY_QUERY_TOTAL_DEADLINE_MS ??= "500";
-process.env.VNPAY_BREAKER_ENABLED ??= "true";
+process.env.VNPAY_BREAKER_ENABLED = PROFILE === "G2" ? "true" : "false";
 process.env.VNPAY_BREAKER_TIMEOUT_MS ??= "550";
 process.env.VNPAY_BREAKER_ERROR_THRESHOLD ??= "50";
 process.env.VNPAY_BREAKER_RESET_TIMEOUT_MS ??= "80";
