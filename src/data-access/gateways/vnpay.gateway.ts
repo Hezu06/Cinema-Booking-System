@@ -390,11 +390,28 @@ export class VnpayGateway implements PaymentGateway {
           message: error.message,
         };
       }
+      /**
+       * Surface the underlying network code. `errorCode` alone says "network error",
+       * which cannot distinguish an unresolvable host (ENOTFOUND), a refused
+       * connection (ECONNREFUSED), a silently dropped packet (ETIMEDOUT) or a reset.
+       * Those need different fixes, and on hosts without a shell this code is the only
+       * way to tell them apart.
+       */
+      const cause = (error as { cause?: { code?: unknown } } | null)?.cause;
+      const networkCode =
+        typeof cause?.code === "string"
+          ? cause.code
+          : typeof (error as { code?: unknown } | null)?.code === "string"
+            ? ((error as { code?: string }).code as string)
+            : undefined;
       return {
         outcome: "UNKNOWN",
         retryable: true,
         errorCode: "VNPAY_NETWORK_ERROR",
-        message: error instanceof Error ? error.message : "VNPAY network request failed",
+        ...(networkCode ? { responseCode: networkCode } : {}),
+        message:
+          networkCode ??
+          (error instanceof Error ? error.message : "VNPAY network request failed"),
       };
     } finally {
       clearTimeout(timeout);

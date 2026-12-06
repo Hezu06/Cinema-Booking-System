@@ -19,6 +19,9 @@ import { PollingWorker } from "./polling-worker.js";
  */
 const NOT_FOUND_CONFIRMATIONS_REQUIRED = 2;
 
+/** VNPAY QueryDR code for "no transaction exists for this reference". */
+const TRANSACTION_NOT_FOUND_RESPONSE_CODE = "91";
+
 export class PaymentReconciliationWorker extends PollingWorker {
   constructor(
     private readonly gateway: PaymentGateway,
@@ -117,6 +120,26 @@ export class PaymentReconciliationWorker extends PollingWorker {
               source: "QUERY",
               outcome:
                 payment.checkCount + 1 >= 5 ? "MANUAL_REVIEW" : "UNKNOWN",
+              /**
+               * Persist why the query did not conclude. Without this the only record of
+               * a failing gateway call is the outcome "UNKNOWN" with a null code, which
+               * is indistinguishable between a timeout, a DNS failure, a refused
+               * connection and a rejected signature — and the host has no shell, so the
+               * database is the only place this can be read.
+               *
+               * Both fields are kept: `errorCode` names the class of failure and
+               * `responseCode` carries the specifics (HTTP status, network errno, or the
+               * gateway's own code).
+               */
+              responseCode:
+                result.outcome === "UNKNOWN"
+                  ? [result.errorCode, result.responseCode]
+                      .filter(
+                        (part): part is string =>
+                          typeof part === "string" && part.length > 0,
+                      )
+                      .join(":") || "NO_DIAGNOSTIC"
+                  : null,
             },
           });
       });
@@ -168,6 +191,8 @@ export class PaymentReconciliationWorker extends PollingWorker {
         paymentId: payment.id,
         source: "QUERY",
         outcome: "NOT_FOUND",
+        // The gateway's own code, so the audit trail shows which answer was counted.
+        responseCode: TRANSACTION_NOT_FOUND_RESPONSE_CODE,
       },
     });
 
