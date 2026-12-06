@@ -170,6 +170,19 @@ export const api = {
       headers: { 'Idempotency-Key': checkoutKey(bookingId, bankCode) },
       body: JSON.stringify({ bookingId, ...(bankCode ? { bankCode } : {}) }),
     }),
+  /**
+   * Creates a SePay virtual account. Unlike VNPAY there is no redirect URL: the response
+   * carries the account number the customer must transfer to.
+   *
+   * The key is provider-scoped so switching between VNPAY and SePay on the same booking
+   * does not reuse a VNPAY idempotency record and fail the conflict check.
+   */
+  createSepayPayment: (bookingId: string) =>
+    request<{ payment: Payment }>('/payments/sepay/create', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': checkoutKey(bookingId, 'SEPAY') },
+      body: JSON.stringify({ bookingId }),
+    }),
   getBookingPayments: (bookingId: string) =>
     request<Payment[]>(`/payments/booking/${bookingId}`),
   // ==========================================

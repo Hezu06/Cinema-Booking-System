@@ -436,8 +436,18 @@ export class PrismaPaymentRepository implements PaymentRepository {
           payment.leaseUntil <= new Date())
       )
         return { rspCode: "02", message: "Stale reconciliation lease" };
+      /**
+       * Success and failure are read from the provider's own vocabulary.
+       *
+       * VNPAY reports success as responseCode 00 + transactionStatus 00. SePay has no such
+       * status: a completed transfer is simply "money arrived", which the gateway layer
+       * normalises to responseCode 00 + transactionStatus "PAID". Checking only for "00"
+       * would silently downgrade every SePay payment to "retained for reconciliation" —
+       * the money arrives, the booking never confirms.
+       */
       const success =
-        data.responseCode === "00" && data.transactionStatus === "00";
+        data.responseCode === "00" &&
+        (data.transactionStatus === "00" || data.transactionStatus === "PAID");
       const failure =
         data.transactionStatus === "02" && data.responseCode !== "07";
       if (

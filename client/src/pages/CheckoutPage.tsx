@@ -1,12 +1,17 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation, useParams } from 'react-router-dom';
-import { Star, AlertCircle, Armchair, Clock, AlertTriangle, X, ShieldCheck, QrCode, CreditCard } from 'lucide-react';
+import { Star, AlertCircle, Armchair, Clock, AlertTriangle, X, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../api/client';
-import type { BookingDetail } from '../types';
+import type { BookingDetail, Payment } from '../types';
 import { checkoutStatus, loadCheckout, saveCheckoutDraft } from '../booking/checkout-state';
 import type { CheckoutDraft } from '../booking/checkout-state';
 import { BookingStepper } from '../components/booking/BookingStepper';
+import {
+  PaymentMethodSelector,
+  VirtualAccountPanel,
+  type PaymentChannel,
+} from '../components/booking/PaymentMethodPanel';
 
 export const CheckoutPage: React.FC = () => {
   const navigate = useNavigate();
@@ -20,6 +25,16 @@ export const CheckoutPage: React.FC = () => {
   const [restoring, setRestoring] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [remainingSeconds, setRemainingSeconds] = useState(0);
+  /**
+   * Which provider the customer intends to use.
+   *
+   * Kept in page state rather than on the server: the choice only matters until a payment
+   * is created, and after that the payment row itself records the provider.
+   */
+  const [channel, setChannel] = useState<PaymentChannel>('SEPAY');
+  /** The SePay payment awaiting a bank transfer, if that is the chosen route. */
+  const [virtualPayment, setVirtualPayment] = useState<Payment | null>(null);
+  const [checkingStatus, setCheckingStatus] = useState(false);
   const actionRunning = useRef(false);
   const knownBookingId = useRef<string | null>(null);
   const requestVersion = useRef(0);
@@ -169,6 +184,42 @@ export const CheckoutPage: React.FC = () => {
       saveCheckoutDraft(draft);
       const activeBookingId = booking.id;
       const bookingCode = booking.bookingCode;
+
+      if (channel === 'SEPAY') {
+        /**
+         * SePay issues a virtual account instead of a redirect URL, so the customer stays
+         * on this page. The booking is already created and holds the seats, which is why
+         * an error here must not lose that state: the receipt and pending id are saved
+         * before the provider call so a reload can resume the same checkout.
+         */
+        sessionStorage.setItem('ticketor_pending_booking_id', activeBookingId);
+        const sepayRes = await api.createSepayPayment(activeBookingId);
+        if (!sepayRes.success || !sepayRes.data?.payment)
+          throw new Error(sepayRes.message || 'Không tạo được thông tin chuyển khoản.');
+
+        const payment = sepayRes.data.payment;
+        setVirtualPayment(payment);
+
+        sessionStorage.setItem(
+          'ticketor_latest_receipt',
+          JSON.stringify({
+            bookingId: activeBookingId,
+            bookingCode: bookingCode || activeBookingId.slice(0, 8).toUpperCase(),
+            movie,
+            cinema,
+            showtime,
+            selectedSeats,
+            grandTotal,
+            customer: {
+              name: user?.fullName || 'Khách hàng',
+              phone: user?.phone || '0901234567',
+              email: user?.email || 'user@example.com',
+            },
+          }),
+        );
+        return;
+      }
+
       const paymentRes = await api.createVnpayPayment(activeBookingId);
       if (!paymentRes.success || !paymentRes.data?.paymentUrl)
         throw new Error(paymentRes.message || 'Không thể phục hồi liên kết VNPAY.');
@@ -201,6 +252,35 @@ export const CheckoutPage: React.FC = () => {
     } finally {
       actionRunning.current = false;
       setIsSubmitting(false);
+    }
+  };
+
+  /**
+   * Re-reads the booking to see whether the transfer has been confirmed.
+   *
+   * Confirmation is driven by the SePay webhook, not by this call, so this is a poll: it
+   * asks the server what it already knows. On success the customer is sent to the ticket
+   * page, which is what the VNPAY redirect would have done.
+   */
+  const checkTransferStatus = async () => {
+    const bookingId = virtualPayment?.bookingId || knownBookingId.current;
+    if (!bookingId || checkingStatus) return;
+    setCheckingStatus(true);
+    try {
+      const response = await api.getBookingById(bookingId);
+      if (response.success && response.data) {
+        const fresh = response.data as BookingDetail;
+        setActiveBooking(fresh);
+        if (fresh.status === 'CONFIRMED') {
+          sessionStorage.removeItem('ticketor_booking_draft');
+          sessionStorage.removeItem('ticketor_pending_booking_id');
+          navigate(`/ticket/${fresh.id}`, { state: { booking: fresh } });
+        }
+      }
+    } catch (err) {
+      console.error('Failed to check transfer status:', err);
+    } finally {
+      setCheckingStatus(false);
     }
   };
 
@@ -392,55 +472,48 @@ export const CheckoutPage: React.FC = () => {
               </p>
             </div>
 
-            {/* Official VNPAY Selection Card */}
-            <div className="p-5 rounded-2xl bg-[#14141E] border-2 border-[#FCFC65]/80 space-y-4 shadow-lg shadow-black/40">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className="w-5 h-5 rounded-full border border-[#FCFC65] bg-[#FCFC65] flex items-center justify-center shrink-0">
-                    <div className="w-2 h-2 rounded-full bg-[#08080C]" />
+            {/* Provider choice — locked once a payment exists for this booking. */}
+            {virtualPayment ? (
+              <VirtualAccountPanel
+                payment={virtualPayment}
+                amount={virtualPayment.amount}
+                bookingCode={activeBooking?.bookingCode ?? ''}
+                secondsLeft={remainingSeconds}
+                isPolling={checkingStatus}
+                onCheckStatus={checkTransferStatus}
+              />
+            ) : (
+              <>
+                <PaymentMethodSelector
+                  channel={channel}
+                  onChange={setChannel}
+                  disabled={isSubmitting || status.pendingPayment}
+                />
+
+                {/* Instructions adapt to the chosen route. */}
+                <div className="p-4 rounded-2xl bg-[#0D0D14] border border-[#242434] space-y-3">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                    <ShieldCheck size={16} className="text-[#FCFC65]" />
+                    <span>Quy trình thanh toán &amp; nhận vé:</span>
                   </div>
-                  <div>
-                    <span className="font-bold text-white text-sm">Cổng Thanh Toán Quốc Gia VNPAY</span>
-                    <span className="ml-2 text-[10px] font-semibold uppercase px-2 py-0.5 rounded bg-[#FCFC65]/20 text-[#FCFC65] border border-[#FCFC65]/40">
-                      Sandbox Thử Nghiệm
-                    </span>
-                  </div>
+                  <ul className="space-y-2 text-xs text-[#8E8E9E] pl-6 list-disc leading-relaxed">
+                    {channel === 'SEPAY' ? (
+                      <>
+                        <li>Bấm <strong>"Tạo thông tin chuyển khoản"</strong> để nhận số tài khoản riêng cho đơn này.</li>
+                        <li>Chuyển khoản đúng số tiền và <strong>đúng nội dung</strong> hiển thị trên trang.</li>
+                        <li>Hệ thống nhận được tiền sẽ tự xác nhận; vé điện tử hiện ra và gửi về email.</li>
+                      </>
+                    ) : (
+                      <>
+                        <li>Bấm <strong>"Thanh toán qua VNPAY"</strong> ở cột bên phải để chuyển sang cổng thanh toán.</li>
+                        <li>Quét mã QR bằng ứng dụng ngân hàng hoặc dùng thông tin thẻ test trên trang VNPAY.</li>
+                        <li>Sau khi thanh toán xong, vé điện tử kèm mã QR hiển thị tức thì và gửi về email.</li>
+                      </>
+                    )}
+                  </ul>
                 </div>
-              </div>
-
-              <p className="text-xs text-[#A0A0B2] leading-relaxed pl-8">
-                Hệ thống kết nối trực tiếp với VNPAY Sandbox để xử lý thanh toán mô phỏng (không trừ tiền thật). Sau khi thanh toán, mã vé sẽ tự động được cấp ngay tức thì.
-              </p>
-
-              {/* Supported payment channels */}
-              <div className="pl-8 grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
-                <div className="p-2.5 rounded-xl bg-[#1A1A26] border border-[#2A2A3C] flex items-center gap-2">
-                  <QrCode size={16} className="text-[#FCFC65] shrink-0" />
-                  <span className="text-[11px] text-white font-medium">VNPAY-QR</span>
-                </div>
-                <div className="p-2.5 rounded-xl bg-[#1A1A26] border border-[#2A2A3C] flex items-center gap-2">
-                  <CreditCard size={16} className="text-[#74CFCF] shrink-0" />
-                  <span className="text-[11px] text-white font-medium">Thẻ ATM / 40+ Ngân Hàng</span>
-                </div>
-                <div className="p-2.5 rounded-xl bg-[#1A1A26] border border-[#2A2A3C] flex items-center gap-2">
-                  <ShieldCheck size={16} className="text-emerald-400 shrink-0" />
-                  <span className="text-[11px] text-white font-medium">Visa · Master · JCB</span>
-                </div>
-              </div>
-            </div>
-
-            {/* Guide & Instructions Box */}
-            <div className="p-4 rounded-2xl bg-[#0D0D14] border border-[#242434] space-y-3">
-              <div className="flex items-center gap-2 text-xs font-semibold text-white">
-                <ShieldCheck size={16} className="text-[#FCFC65]" />
-                <span>Quy trình thanh toán & nhận vé:</span>
-              </div>
-              <ul className="space-y-2 text-xs text-[#8E8E9E] pl-6 list-disc leading-relaxed">
-                <li>Bấm nút <strong>"Thanh toán qua VNPAY Sandbox"</strong> ở cột bên phải để chuyển sang cổng thanh toán.</li>
-                <li>Quét mã QR bằng ứng dụng ngân hàng hoặc sử dụng thông tin thẻ test có sẵn trên trang VNPAY.</li>
-                <li>Sau khi thanh toán hoàn tất, vé điện tử kèm mã QR sẽ hiển thị tức thì và gửi về email của bạn.</li>
-              </ul>
-            </div>
+              </>
+            )}
           </div>
 
           {/* 3. RIGHT COLUMN: Order Details (Figma screen 1 & 2) */}
@@ -509,16 +582,28 @@ export const CheckoutPage: React.FC = () => {
             <div className="pt-2 space-y-2.5">
               <button
                 onClick={handleCompletePayment}
-                disabled={!canPay}
+                disabled={!canPay || !!virtualPayment}
                 className="w-full py-3.5 rounded-xl bg-[#FCFC65] hover:bg-[#EAEA48] disabled:opacity-40 disabled:cursor-not-allowed text-[#08080C] font-bold text-xs shadow-neon transition transform active:scale-95 flex items-center justify-center gap-2"
               >
                 {isSubmitting ? (
                   <>
                     <span className="w-3.5 h-3.5 border-2 border-black border-t-transparent rounded-full animate-spin" />
-                    <span>Đang tạo liên kết VNPAY...</span>
+                    <span>
+                      {channel === 'SEPAY'
+                        ? 'Đang tạo thông tin chuyển khoản...'
+                        : 'Đang tạo liên kết VNPAY...'}
+                    </span>
                   </>
                 ) : (
-                  <span>{status.pendingPayment ? 'Tiếp tục thanh toán VNPAY' : 'Thanh toán qua VNPAY Sandbox'}</span>
+                  <span>
+                    {channel === 'SEPAY'
+                      ? status.pendingPayment
+                        ? 'Xem lại thông tin chuyển khoản'
+                        : 'Tạo thông tin chuyển khoản'
+                      : status.pendingPayment
+                        ? 'Tiếp tục thanh toán VNPAY'
+                        : 'Thanh toán qua VNPAY'}
+                  </span>
                 )}
               </button>
 

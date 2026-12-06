@@ -163,12 +163,22 @@ export interface Payment {
   txnRef: string;
   amount: number;
   reviewRequired?: boolean;
-  method: 'VNPAY';
+  method: 'VNPAY' | 'SEPAY';
   status: 'PENDING' | 'SUCCESS' | 'FAILED' | 'EXPIRED' | 'REFUND_PENDING' | 'REFUNDED';
   transactionNo?: string | null;
   responseCode?: string | null;
   createdAt: string;
   updatedAt: string;
+  /**
+   * Present for SePay payments: the account the customer transfers to. A null account
+   * means the provider has not issued one yet, or the call failed and should be retried.
+   */
+  virtualAccount?: {
+    orderCode: string | null;
+    accountNumber: string | null;
+    bank: string | null;
+    holder: string | null;
+  } | null;
   refund?: Refund | null;
 }
 
