@@ -171,12 +171,39 @@ const CopyRow: React.FC<{ label: string; value: string; emphasize?: boolean }> =
 };
 
 /**
+ * Builds a VietQR image URL for the virtual account.
+ *
+ * `vietqr.app/img` is the endpoint SePay documents (qr.sepay.vn/img serves the same
+ * image). The QR is "dynamic": amount and description are embedded, so scanning it with
+ * a banking app fills every field. That matters because the content is what SePay uses to
+ * match the transfer to the order — typing a 19-character VA by hand is the easiest way
+ * to lose a payment.
+ *
+ * Returns null when the bank or account is missing rather than emitting a broken image.
+ */
+function buildQrUrl(account: {
+  accountNumber: string;
+  bank: string | null;
+  orderCode: string | null;
+}, amount: number): string | null {
+  if (!account.bank || !account.accountNumber) return null;
+  const params = new URLSearchParams({
+    acc: account.accountNumber,
+    bank: account.bank,
+    amount: String(Math.round(amount)),
+  });
+  const description = account.orderCode ?? account.accountNumber;
+  if (description) params.set('des', description);
+  return `https://vietqr.app/img?${params.toString()}`;
+}
+
+/**
  * Shows the virtual account the customer must transfer to.
  *
  * The transfer content matters more than the account number: SePay matches the incoming
  * transfer to this order by the code embedded in the content. Paying the right amount to
  * the right account with the wrong content leaves the money received but the booking
- * unconfirmed, so that field is the visually emphasised one.
+ * unconfirmed, so that field is the visually emphasised one and the QR carries it too.
  */
 export const VirtualAccountPanel: React.FC<VirtualAccountPanelProps> = ({
   payment,
@@ -188,6 +215,7 @@ export const VirtualAccountPanel: React.FC<VirtualAccountPanelProps> = ({
 }) => {
   const account = payment.virtualAccount;
   const [copiedAll, setCopiedAll] = useState(false);
+  const [qrFailed, setQrFailed] = useState(false);
   const minutes = Math.floor(secondsLeft / 60);
   const seconds = secondsLeft % 60;
   const countdown = `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
@@ -216,6 +244,10 @@ export const VirtualAccountPanel: React.FC<VirtualAccountPanelProps> = ({
   }
 
   const transferContent = account.orderCode ?? account.accountNumber;
+  const qrUrl = buildQrUrl(
+    { accountNumber: account.accountNumber, bank: account.bank, orderCode: account.orderCode },
+    amount,
+  );
 
   const copyAll = async () => {
     const text = [
@@ -251,6 +283,25 @@ export const VirtualAccountPanel: React.FC<VirtualAccountPanelProps> = ({
           {countdown}
         </span>
       </div>
+
+      {/* QR first: scanning fills every field, which is the reliable path. */}
+      {qrUrl && !qrFailed && (
+        <div className="flex flex-col items-center gap-2 py-1">
+          <div className="p-2 rounded-2xl bg-white">
+            <img
+              src={qrUrl}
+              alt="Mã QR chuyển khoản"
+              width={176}
+              height={176}
+              className="w-44 h-44 block"
+              onError={() => setQrFailed(true)}
+            />
+          </div>
+          <p className="text-[11px] text-[#8E8E9E] text-center">
+            Mở app ngân hàng và quét mã — số tiền và nội dung được điền sẵn
+          </p>
+        </div>
+      )}
 
       <div className="rounded-xl bg-[#0D0D14] border border-[#242434] px-3 py-1">
         <CopyRow label="Ngân hàng" value={account.bank ?? '—'} />
