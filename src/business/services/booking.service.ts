@@ -108,6 +108,13 @@ export class BookingService {
     );
   }
 
+  async getActiveCheckout(userId: string, showtimeId: string): Promise<BookingDetail | null> {
+    const bookings = await this.bookingRepository.findAll({
+      userId, showtimeId, status: "PENDING",
+    });
+    return bookings[0] ?? null;
+  }
+
   async getMyBookings(userId: string): Promise<BookingDetail[]> {
     return this.bookingRepository.findAll({ userId });
   }

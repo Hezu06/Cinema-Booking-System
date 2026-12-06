@@ -53,6 +53,16 @@ export class BookingController {
     });
   });
 
+  getActiveCheckout = asyncHandler(async (request: Request, response: Response) => {
+    const user = (request as AuthenticatedRequest).user;
+    const booking = await this.bookingService.getActiveCheckout(
+      user.userId,
+      request.query.showtimeId as string,
+    );
+    response.setHeader("Cache-Control", "no-store");
+    return response.status(200).json({ success: true, data: booking });
+  });
+
   getMyBookings = asyncHandler(async (request: Request, response: Response) => {
     const user = (request as AuthenticatedRequest).user;
     const bookings = await this.bookingService.getMyBookings(user.userId);

@@ -8,6 +8,7 @@ import {
   emailLimiter,
 } from "../middlewares/rate-limit.middleware.js";
 import {
+  activeCheckoutQuerySchema,
   bookingIdParamSchema,
   bookingQuerySchema,
   cancelBookingSchema,
@@ -37,6 +38,11 @@ bookingRouter.post(
   "/",
   validateRequest({ body: createBookingSchema }),
   container.bookingController.createBooking,
+);
+bookingRouter.get(
+  "/active-checkout",
+  validateRequest({ query: activeCheckoutQuerySchema }),
+  container.bookingController.getActiveCheckout,
 );
 bookingRouter.get("/my-bookings", container.bookingController.getMyBookings);
 bookingRouter.get(

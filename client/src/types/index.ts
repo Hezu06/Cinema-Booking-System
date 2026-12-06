@@ -99,6 +99,7 @@ export interface BookingSeat {
 }
 
 export interface BookingDetail {
+  reservationId?: string | null;
   id: string;
   userId: string;
   showtimeId: string;
@@ -161,6 +162,7 @@ export interface Payment {
   bookingId: string;
   txnRef: string;
   amount: number;
+  reviewRequired?: boolean;
   method: 'VNPAY';
   status: 'PENDING' | 'SUCCESS' | 'FAILED' | 'EXPIRED' | 'REFUND_PENDING' | 'REFUNDED';
   transactionNo?: string | null;
