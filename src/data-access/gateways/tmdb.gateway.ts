@@ -81,11 +81,14 @@ const PRESET_BLOCKBUSTER_MOVIES: ExternalMovieData[] = [
 
 export class TmdbGateway implements ExternalMovieGateway {
   public readonly breaker: CircuitBreaker<[], ExternalMovieData[]>;
+  private readonly requestTimeoutMs: number;
 
   constructor(options?: Partial<CircuitBreakerOptions<[], ExternalMovieData[]>>) {
+    this.requestTimeoutMs =
+      options?.timeoutMs ?? Number(process.env.CIRCUIT_BREAKER_TIMEOUT ?? 3000);
     this.breaker = new CircuitBreaker<[], ExternalMovieData[]>({
       name: "TmdbMovieGateway",
-      timeoutMs: options?.timeoutMs ?? Number(process.env.CIRCUIT_BREAKER_TIMEOUT ?? 3000),
+      timeoutMs: this.requestTimeoutMs,
       errorThresholdPercentage: options?.errorThresholdPercentage ?? Number(process.env.CIRCUIT_BREAKER_ERROR_THRESHOLD ?? 50),
       resetTimeoutMs: options?.resetTimeoutMs ?? Number(process.env.CIRCUIT_BREAKER_RESET_TIMEOUT ?? 10000),
       volumeThreshold: options?.volumeThreshold ?? Number(process.env.CIRCUIT_BREAKER_VOLUME_THRESHOLD ?? 5),
@@ -126,6 +129,7 @@ export class TmdbGateway implements ExternalMovieGateway {
 
     const res = await fetch(url.toString(), {
       headers,
+      signal: AbortSignal.timeout(this.requestTimeoutMs),
     });
 
     if (!res.ok) {

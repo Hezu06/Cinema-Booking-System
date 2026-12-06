@@ -27,7 +27,8 @@
     "test:all-circuit-breakers": "tsx scripts/test-all-circuit-breakers.ts",
     "test:rate-limit-and-cache": "tsx scripts/test-rate-limit-and-cache.ts",
     "test:ingress": "tsx scripts/test-ingress-and-throttling.ts",
-    "test:abandoned-checkout": "tsx scripts/test-abandoned-checkout.ts"
+    "test:abandoned-checkout": "tsx scripts/test-abandoned-checkout.ts",
+    "test:health-resilience": "tsx scripts/test-health-and-resilience.ts"
   },
   "repository": {
     "type": "git",
