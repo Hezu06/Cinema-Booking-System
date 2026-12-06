@@ -28,9 +28,32 @@ export interface PaymentQueryRequest {
   amount: number;
   createdAt: Date;
 }
+export type PaymentQueryErrorCode =
+  | "VNPAY_NOT_CONFIGURED"
+  | "VNPAY_HTTP_ERROR"
+  | "VNPAY_NETWORK_ERROR"
+  | "VNPAY_TIMEOUT"
+  | "VNPAY_CIRCUIT_OPEN"
+  | "VNPAY_CIRCUIT_TIMEOUT"
+  | "VNPAY_INVALID_RESPONSE"
+  | "VNPAY_INVALID_SIGNATURE";
 export type PaymentQueryResult =
-  | { outcome: "UNKNOWN" }
-  | { outcome: "SUCCESS" | "FINAL_FAILURE"; data: ProcessPaymentCallbackData };
+  | {
+      outcome: "UNKNOWN";
+      retryable?: boolean | undefined;
+      responseCode?: string | undefined;
+      transactionStatus?: string | undefined;
+      transactionNo?: string | undefined;
+      bankCode?: string | undefined;
+      payDate?: Date | undefined;
+      message?: string | undefined;
+      errorCode?: PaymentQueryErrorCode | undefined;
+    }
+  | {
+      outcome: "SUCCESS" | "FINAL_FAILURE";
+      data: ProcessPaymentCallbackData;
+      retryable?: false | undefined;
+    };
 export interface PaymentGateway {
   isConfigured(): boolean;
   createPaymentUrl(data: PaymentGatewayRequest): string;

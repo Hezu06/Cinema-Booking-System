@@ -1,19 +1,79 @@
-import { parseVnpayDate } from "../../business/utils/vnpay-date.util.js";
-export { parseVnpayDate } from "../../business/utils/vnpay-date.util.js";
-import { createHmac, timingSafeEqual, randomUUID } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import type {
   PaymentGateway,
   PaymentGatewayRequest,
   PaymentQueryRequest,
   PaymentQueryResult,
+  ProcessPaymentCallbackData,
 } from "../../business/interfaces/payment.interface.js";
+import { parseVnpayDate } from "../../business/utils/vnpay-date.util.js";
+import {
+  CircuitBreaker,
+  CircuitBreakerError,
+  CircuitBreakerTimeoutError,
+} from "../resilience/circuit-breaker.js";
+import { executeWithRetry } from "../resilience/retry.js";
 
 interface VnpayConfig {
   tmnCode?: string | undefined;
   hashSecret?: string | undefined;
   paymentUrl?: string | undefined;
   returnUrl?: string | undefined;
+  queryUrl?: string | undefined;
+  queryTimeoutMs?: number | undefined;
+  queryMaxAttempts?: number | undefined;
+  queryRetryBaseMs?: number | undefined;
+  queryRetryMaxMs?: number | undefined;
+  queryTotalDeadlineMs?: number | undefined;
+  queryIpAddress?: string | undefined;
+  breakerEnabled?: boolean | undefined;
+  breakerTimeoutMs?: number | undefined;
+  breakerErrorThresholdPercentage?: number | undefined;
+  breakerResetTimeoutMs?: number | undefined;
+  breakerVolumeThreshold?: number | undefined;
+  breakerRollingWindowMs?: number | undefined;
 }
+
+type VnpayQueryResponse = Record<string, unknown>;
+
+class VnpayInvalidResponseError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "VnpayInvalidResponseError";
+  }
+}
+
+class VnpayDependencyError extends Error {
+  constructor(public readonly result: PaymentQueryResult) {
+    super(
+      result.outcome === "UNKNOWN"
+        ? result.message ?? "VNPAY QueryDR dependency failure"
+        : "VNPAY QueryDR dependency failure",
+    );
+    this.name = "VnpayDependencyError";
+  }
+}
+
+const QUERY_RESPONSE_SIGNATURE_FIELDS = [
+  "vnp_ResponseId",
+  "vnp_Command",
+  "vnp_ResponseCode",
+  "vnp_Message",
+  "vnp_TmnCode",
+  "vnp_TxnRef",
+  "vnp_Amount",
+  "vnp_BankCode",
+  "vnp_PayDate",
+  "vnp_TransactionNo",
+  "vnp_TransactionType",
+  "vnp_TransactionStatus",
+  "vnp_OrderInfo",
+  "vnp_PromotionCode",
+  "vnp_PromotionAmount",
+] as const;
+
+const FINAL_FAILED_TRANSACTION_STATUSES = new Set(["02", "07", "09"]);
+const RETRYABLE_QUERY_RESPONSE_CODES = new Set(["91", "94", "99"]);
 
 function encode(value: string): string {
   return encodeURIComponent(value).replace(/%20/g, "+");
@@ -42,20 +102,116 @@ function formatVnpayDate(date: Date): string {
   return `${get("year")}${get("month")}${get("day")}${get("hour")}${get("minute")}${get("second")}`;
 }
 
+function hmacSha512(secret: string, data: string): string {
+  return createHmac("sha512", secret).update(data, "utf8").digest("hex");
+}
+
+function safeHashEquals(receivedHash: string, expectedHash: string): boolean {
+  const received = Buffer.from(receivedHash.toLowerCase(), "utf8");
+  const expected = Buffer.from(expectedHash.toLowerCase(), "utf8");
+  return received.length === expected.length && timingSafeEqual(received, expected);
+}
+
+function stringField(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function positiveNumber(value: number | string | undefined, fallback: number): number {
+  const parsed = Number(value ?? fallback);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function positiveInteger(value: number | string | undefined, fallback: number): number {
+  return Math.max(1, Math.floor(positiveNumber(value, fallback)));
+}
+
+function booleanValue(value: boolean | string | undefined, fallback: boolean): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") return value.toLowerCase() !== "false";
+  return fallback;
+}
+
+function shouldRetryQueryImmediately(result: PaymentQueryResult): boolean {
+  if (result.outcome !== "UNKNOWN") return false;
+  if (result.errorCode === "VNPAY_NETWORK_ERROR" || result.errorCode === "VNPAY_TIMEOUT") {
+    return true;
+  }
+  if (result.errorCode === "VNPAY_HTTP_ERROR") {
+    const status = Number(result.responseCode);
+    return status === 429 || status >= 500;
+  }
+  return result.responseCode === "99";
+}
+
 export class VnpayGateway implements PaymentGateway {
+  public readonly breaker: CircuitBreaker<[PaymentQueryRequest], PaymentQueryResult>;
+
   private readonly tmnCode: string;
   private readonly hashSecret: string;
   private readonly paymentUrl: string;
   private readonly returnUrl: string;
+  private readonly queryUrl: string;
+  private readonly queryTimeoutMs: number;
+  private readonly queryMaxAttempts: number;
+  private readonly queryRetryBaseMs: number;
+  private readonly queryRetryMaxMs: number;
+  private readonly queryTotalDeadlineMs: number;
+  private readonly queryIpAddress: string;
 
   constructor(config: VnpayConfig = {}) {
     this.tmnCode = config.tmnCode ?? process.env.VNPAY_TMN_CODE ?? "";
     this.hashSecret = config.hashSecret ?? process.env.VNPAY_HASH_SECRET ?? "";
-    this.paymentUrl =
-      config.paymentUrl ??
-      process.env.VNPAY_PAYMENT_URL ??
-      "https://sandbox.vnpayment.vn/paymentv2/vpcpay.html";
+    this.paymentUrl = config.paymentUrl ?? process.env.VNPAY_PAYMENT_URL ?? "https://sandbox.vnpayment.vn/paymentv2/vpcpay.html";
     this.returnUrl = config.returnUrl ?? process.env.VNPAY_RETURN_URL ?? "";
+    this.queryUrl = config.queryUrl ?? process.env.VNPAY_QUERY_URL ?? "https://sandbox.vnpayment.vn/merchant_webapi/api/transaction";
+    this.queryTimeoutMs = positiveNumber(
+      config.queryTimeoutMs ?? process.env.VNPAY_QUERY_TIMEOUT_MS,
+      1500,
+    );
+    this.queryMaxAttempts = positiveInteger(
+      config.queryMaxAttempts ?? process.env.VNPAY_QUERY_MAX_ATTEMPTS,
+      3,
+    );
+    this.queryRetryBaseMs = positiveNumber(
+      config.queryRetryBaseMs ?? process.env.VNPAY_QUERY_RETRY_BASE_MS,
+      200,
+    );
+    this.queryRetryMaxMs = positiveNumber(
+      config.queryRetryMaxMs ?? process.env.VNPAY_QUERY_RETRY_MAX_MS,
+      1000,
+    );
+    this.queryTotalDeadlineMs = positiveNumber(
+      config.queryTotalDeadlineMs ?? process.env.VNPAY_QUERY_TOTAL_DEADLINE_MS,
+      5000,
+    );
+    this.queryIpAddress = config.queryIpAddress ?? process.env.VNPAY_QUERY_IP ?? "127.0.0.1";
+    this.breaker = new CircuitBreaker<[PaymentQueryRequest], PaymentQueryResult>({
+      name: "VnpayQueryGateway",
+      timeoutMs: positiveNumber(
+        config.breakerTimeoutMs ?? process.env.VNPAY_BREAKER_TIMEOUT_MS,
+        this.queryTotalDeadlineMs + 500,
+      ),
+      errorThresholdPercentage: positiveNumber(
+        config.breakerErrorThresholdPercentage ?? process.env.VNPAY_BREAKER_ERROR_THRESHOLD,
+        50,
+      ),
+      resetTimeoutMs: positiveNumber(
+        config.breakerResetTimeoutMs ?? process.env.VNPAY_BREAKER_RESET_TIMEOUT_MS,
+        10_000,
+      ),
+      volumeThreshold: positiveInteger(
+        config.breakerVolumeThreshold ?? process.env.VNPAY_BREAKER_VOLUME_THRESHOLD,
+        5,
+      ),
+      rollingWindowMs: positiveNumber(
+        config.breakerRollingWindowMs ?? process.env.VNPAY_BREAKER_ROLLING_WINDOW_MS,
+        10_000,
+      ),
+      enabled: booleanValue(
+        config.breakerEnabled ?? process.env.VNPAY_BREAKER_ENABLED,
+        true,
+      ),
+    });
   }
 
   isConfigured(): boolean {
@@ -83,134 +239,233 @@ export class VnpayGateway implements PaymentGateway {
     if (data.bankCode) params.vnp_BankCode = data.bankCode;
 
     const query = canonicalQuery(params);
-    const secureHash = createHmac("sha512", this.hashSecret)
-      .update(query, "utf8")
-      .digest("hex");
+    const secureHash = hmacSha512(this.hashSecret, query);
     return `${this.paymentUrl}?${query}&vnp_SecureHash=${secureHash}`;
   }
 
-  async queryPayment(data: PaymentQueryRequest): Promise<PaymentQueryResult> {
-    if (!this.isConfigured()) return { outcome: "UNKNOWN" };
-    const request: Record<string, string> = {
-      vnp_RequestId: randomUUID().replaceAll("-", ""),
-      vnp_Version: "2.1.0",
-      vnp_Command: "querydr",
-      vnp_TmnCode: this.tmnCode,
-      vnp_TxnRef: data.txnRef,
-      vnp_TransactionDate: formatVnpayDate(data.createdAt),
-      vnp_CreateDate: formatVnpayDate(new Date()),
-      vnp_IpAddr: process.env.VNPAY_QUERY_IP ?? "127.0.0.1",
-      vnp_OrderInfo: `Query ${data.txnRef}`,
-    };
-    const requestFields = [
-      "vnp_RequestId",
-      "vnp_Version",
-      "vnp_Command",
-      "vnp_TmnCode",
-      "vnp_TxnRef",
-      "vnp_TransactionDate",
-      "vnp_CreateDate",
-      "vnp_IpAddr",
-      "vnp_OrderInfo",
-    ];
-    request.vnp_SecureHash = createHmac("sha512", this.hashSecret)
-      .update(requestFields.map((key) => request[key] ?? "").join("|"))
-      .digest("hex");
-    try {
-      // One bounded query. Delayed retries and the total attempt budget belong to
-      // the reconciliation worker, which keeps an audit trail for each attempt.
-      const response = await fetch(
-        process.env.VNPAY_QUERY_URL ??
-          "https://sandbox.vnpayment.vn/merchant_webapi/api/transaction",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(request),
-          signal: AbortSignal.timeout(5_000),
-        },
-      );
-      if (!response.ok) return { outcome: "UNKNOWN" };
-      const body: unknown = await response.json();
-      if (!body || typeof body !== "object" || Array.isArray(body))
-        return { outcome: "UNKNOWN" };
-      const result = Object.fromEntries(
-        Object.entries(body).filter(
-          (entry): entry is [string, string] => typeof entry[1] === "string",
-        ),
-      );
-      const responseFields = [
-        "vnp_ResponseId",
-        "vnp_Command",
-        "vnp_ResponseCode",
-        "vnp_Message",
-        "vnp_TmnCode",
-        "vnp_TxnRef",
-        "vnp_Amount",
-        "vnp_BankCode",
-        "vnp_PayDate",
-        "vnp_TransactionNo",
-        "vnp_TransactionType",
-        "vnp_TransactionStatus",
-        "vnp_OrderInfo",
-        "vnp_PromotionCode",
-        "vnp_PromotionAmount",
-      ];
-      const expected = createHmac("sha512", this.hashSecret)
-        .update(responseFields.map((key) => result[key] ?? "").join("|"))
-        .digest("hex");
-      const received = result.vnp_SecureHash?.toLowerCase() ?? "";
-      if (
-        received.length !== expected.length ||
-        !timingSafeEqual(Buffer.from(received), Buffer.from(expected)) ||
-        result.vnp_TmnCode !== this.tmnCode ||
-        result.vnp_TxnRef !== data.txnRef ||
-        result.vnp_Command !== "querydr" ||
-        result.vnp_ResponseCode !== "00" ||
-        result.vnp_TransactionType !== "01" ||
-        !/^\d+$/.test(result.vnp_Amount ?? "") ||
-        Number(result.vnp_Amount) / 100 !== data.amount
-      )
-        return { outcome: "UNKNOWN" };
-      const status = result.vnp_TransactionStatus;
-      if (status !== "00" && status !== "02") return { outcome: "UNKNOWN" };
-      return {
-        outcome: status === "00" ? "SUCCESS" : "FINAL_FAILURE",
-        data: {
-          txnRef: data.txnRef,
-          amount: data.amount,
-          responseCode: status === "00" ? "00" : "99",
-          transactionStatus: status,
-          transactionNo:
-            result.vnp_TransactionNo && result.vnp_TransactionNo !== "0"
-              ? result.vnp_TransactionNo
-              : undefined,
-          bankCode: result.vnp_BankCode,
-          payDate: parseVnpayDate(result.vnp_PayDate),
-        },
-      };
-    } catch {
-      return { outcome: "UNKNOWN" };
-    }
-  }
-
   verifyCallback(params: Record<string, string>): boolean {
-    if (!this.hashSecret || params.vnp_TmnCode !== this.tmnCode) return false;
+    if (!this.hashSecret) return false;
     const receivedHash = params.vnp_SecureHash;
     if (!receivedHash) return false;
 
     const signedParams = Object.fromEntries(
-      Object.entries(params).filter(
-        ([key]) => key !== "vnp_SecureHash" && key !== "vnp_SecureHashType",
-      ),
+      Object.entries(params).filter(([key]) => key !== "vnp_SecureHash" && key !== "vnp_SecureHashType"),
     );
-    const expectedHash = createHmac("sha512", this.hashSecret)
-      .update(canonicalQuery(signedParams), "utf8")
-      .digest("hex");
+    const expectedHash = hmacSha512(this.hashSecret, canonicalQuery(signedParams));
+    return safeHashEquals(receivedHash, expectedHash);
+  }
 
-    const received = Buffer.from(receivedHash.toLowerCase(), "utf8");
-    const expected = Buffer.from(expectedHash.toLowerCase(), "utf8");
-    return (
-      received.length === expected.length && timingSafeEqual(received, expected)
+  async queryPayment(data: PaymentQueryRequest): Promise<PaymentQueryResult> {
+    if (!this.tmnCode || !this.hashSecret || !this.queryUrl) {
+      return {
+        outcome: "UNKNOWN",
+        retryable: false,
+        errorCode: "VNPAY_NOT_CONFIGURED",
+        message: "VNPAY QueryDR is not configured",
+      };
+    }
+
+    try {
+      return await this.breaker.execute(async (input) => {
+        const result = await this.queryPaymentWithRetry(input);
+        if (shouldRetryQueryImmediately(result)) {
+          throw new VnpayDependencyError(result);
+        }
+        return result;
+      }, data);
+    } catch (error) {
+      if (error instanceof VnpayDependencyError) return error.result;
+      if (error instanceof CircuitBreakerError) {
+        return {
+          outcome: "UNKNOWN",
+          retryable: true,
+          errorCode: "VNPAY_CIRCUIT_OPEN",
+          message: error.message,
+        };
+      }
+      if (error instanceof CircuitBreakerTimeoutError) {
+        return {
+          outcome: "UNKNOWN",
+          retryable: true,
+          errorCode: "VNPAY_CIRCUIT_TIMEOUT",
+          message: error.message,
+        };
+      }
+      throw error;
+    }
+  }
+
+  private queryPaymentWithRetry(data: PaymentQueryRequest): Promise<PaymentQueryResult> {
+    return executeWithRetry(
+      ({ remainingMs }) => this.queryPaymentOnce(data, Math.min(this.queryTimeoutMs, remainingMs)),
+      {
+        maxAttempts: this.queryMaxAttempts,
+        baseDelayMs: this.queryRetryBaseMs,
+        maxDelayMs: this.queryRetryMaxMs,
+        totalDeadlineMs: this.queryTotalDeadlineMs,
+        shouldRetry: shouldRetryQueryImmediately,
+      },
     );
+  }
+
+  private async queryPaymentOnce(
+    data: PaymentQueryRequest,
+    timeoutMs: number,
+  ): Promise<PaymentQueryResult> {
+    const requestId = randomUUID().replaceAll("-", "");
+    const createDate = formatVnpayDate(new Date());
+    const transactionDate = formatVnpayDate(data.createdAt);
+    const orderInfo = `Query transaction ${data.txnRef}`;
+    const signatureData = [
+      requestId,
+      "2.1.0",
+      "querydr",
+      this.tmnCode,
+      data.txnRef,
+      transactionDate,
+      createDate,
+      this.queryIpAddress,
+      orderInfo,
+    ].join("|");
+
+    const body: Record<string, string> = {
+      vnp_RequestId: requestId,
+      vnp_Version: "2.1.0",
+      vnp_Command: "querydr",
+      vnp_TmnCode: this.tmnCode,
+      vnp_TxnRef: data.txnRef,
+      vnp_OrderInfo: orderInfo,
+      vnp_TransactionDate: transactionDate,
+      vnp_CreateDate: createDate,
+      vnp_IpAddr: this.queryIpAddress,
+      vnp_SecureHash: hmacSha512(this.hashSecret, signatureData),
+    };
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
+    try {
+      const response = await fetch(this.queryUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        return {
+          outcome: "UNKNOWN",
+          retryable: response.status === 429 || response.status >= 500,
+          errorCode: "VNPAY_HTTP_ERROR",
+          responseCode: String(response.status),
+          message: `VNPAY QueryDR returned HTTP ${response.status}`,
+        };
+      }
+
+      const parsed: unknown = await response.json();
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new VnpayInvalidResponseError("Response body is not an object");
+      }
+      return this.mapQueryResponse(parsed as VnpayQueryResponse, data);
+    } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") {
+        return {
+          outcome: "UNKNOWN",
+          retryable: true,
+          errorCode: "VNPAY_TIMEOUT",
+          message: `VNPAY QueryDR exceeded ${Math.max(1, timeoutMs)} ms`,
+        };
+      }
+      if (error instanceof SyntaxError || error instanceof VnpayInvalidResponseError) {
+        return {
+          outcome: "UNKNOWN",
+          retryable: false,
+          errorCode: "VNPAY_INVALID_RESPONSE",
+          message: error.message,
+        };
+      }
+      return {
+        outcome: "UNKNOWN",
+        retryable: true,
+        errorCode: "VNPAY_NETWORK_ERROR",
+        message: error instanceof Error ? error.message : "VNPAY network request failed",
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  private mapQueryResponse(
+    payload: VnpayQueryResponse,
+    data: PaymentQueryRequest,
+  ): PaymentQueryResult {
+    const responseHash = stringField(payload.vnp_SecureHash);
+    const responseSignatureData = QUERY_RESPONSE_SIGNATURE_FIELDS
+      .map((field) => stringField(payload[field]))
+      .join("|");
+    if (!responseHash || !safeHashEquals(responseHash, hmacSha512(this.hashSecret, responseSignatureData))) {
+      return {
+        outcome: "UNKNOWN",
+        retryable: false,
+        errorCode: "VNPAY_INVALID_SIGNATURE",
+        message: "VNPAY QueryDR response signature is invalid",
+      };
+    }
+
+    const responseCode = stringField(payload.vnp_ResponseCode);
+    const transactionStatus = stringField(payload.vnp_TransactionStatus);
+    const amount = Number(stringField(payload.vnp_Amount)) / 100;
+    const common = {
+      responseCode,
+      transactionStatus,
+      transactionNo: stringField(payload.vnp_TransactionNo) || undefined,
+      bankCode: stringField(payload.vnp_BankCode) || undefined,
+      payDate: parseVnpayDate(stringField(payload.vnp_PayDate)),
+      message: stringField(payload.vnp_Message) || undefined,
+    };
+    const callbackData: ProcessPaymentCallbackData = {
+      txnRef: data.txnRef,
+      amount: data.amount,
+      responseCode,
+      transactionStatus,
+      source: "QUERY",
+      ...(common.transactionNo !== undefined ? { transactionNo: common.transactionNo } : {}),
+      ...(common.bankCode !== undefined ? { bankCode: common.bankCode } : {}),
+      ...(common.payDate !== undefined ? { payDate: common.payDate } : {}),
+    };
+
+    if (
+      stringField(payload.vnp_TmnCode) !== this.tmnCode ||
+      stringField(payload.vnp_TxnRef) !== data.txnRef
+    ) {
+      return {
+        outcome: "UNKNOWN",
+        retryable: false,
+        ...common,
+        errorCode: "VNPAY_INVALID_RESPONSE",
+        message: "VNPAY QueryDR response does not match the requested transaction",
+      };
+    }
+
+    if (responseCode === "00" && amount !== data.amount) {
+      return {
+        outcome: "UNKNOWN",
+        retryable: false,
+        ...common,
+        errorCode: "VNPAY_INVALID_RESPONSE",
+        message: "VNPAY QueryDR response amount does not match the payment",
+      };
+    }
+
+    if (responseCode === "00" && transactionStatus === "00") {
+      return { outcome: "SUCCESS", data: callbackData, retryable: false };
+    }
+    if (responseCode === "00" && FINAL_FAILED_TRANSACTION_STATUSES.has(transactionStatus)) {
+      return { outcome: "FINAL_FAILURE", data: callbackData, retryable: false };
+    }
+
+    return {
+      outcome: "UNKNOWN",
+      retryable: responseCode === "00" || RETRYABLE_QUERY_RESPONSE_CODES.has(responseCode),
+      ...common,
+    };
   }
 }
