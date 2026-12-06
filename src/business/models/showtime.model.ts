@@ -52,6 +52,7 @@ export interface Showtime {
 }
 
 export interface ShowtimeSeatView {
+  reservationId: string | null;
   id: string;
   showtimeId: string;
   seatId: string;

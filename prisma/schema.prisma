@@ -18,26 +18,27 @@ enum AuthProvider {
 }
 
 model User {
-  id                     String        @id @default(uuid())
+  id                     String       @id @default(uuid())
   fullName               String
-  email                  String        @unique
+  email                  String       @unique
   passwordHash           String?
-  phone                  String?       @unique
-  role                   UserRole      @default(CUSTOMER)
-  status                 UserStatus    @default(ACTIVE)
-  provider               AuthProvider  @default(LOCAL)
-  googleId               String?       @unique
+  phone                  String?      @unique
+  role                   UserRole     @default(CUSTOMER)
+  status                 UserStatus   @default(ACTIVE)
+  provider               AuthProvider @default(LOCAL)
+  googleId               String?      @unique
   avatar                 String?
-  isVerified             Boolean       @default(false)
+  isVerified             Boolean      @default(false)
   verificationToken      String?
   verificationExpiresAt  DateTime?
   resetPasswordToken     String?
   resetPasswordExpiresAt DateTime?
-  createdAt              DateTime      @default(now())
-  updatedAt              DateTime      @default(now()) @updatedAt
+  createdAt              DateTime     @default(now())
+  updatedAt              DateTime     @default(now()) @updatedAt
 
   heldShowtimeSeats ShowtimeSeat[] @relation("HeldShowtimeSeats")
   bookings          Booking[]
+  reservations      Reservation[]
 }
 
 enum UserRole {
@@ -118,8 +119,8 @@ model Room {
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
-  cinema Cinema @relation(fields: [cinemaId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  seats Seat[]
+  cinema    Cinema     @relation(fields: [cinemaId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  seats     Seat[]
   showtimes Showtime[]
 
   @@unique([cinemaId, name])
@@ -151,7 +152,7 @@ model Showtime {
   roomId    String         @map("room_id")
   startTime DateTime       @map("start_time")
   endTime   DateTime       @map("end_time")
-  basePrice Decimal        @db.Decimal(10, 2) @map("base_price")
+  basePrice Decimal        @map("base_price") @db.Decimal(10, 2)
   status    ShowtimeStatus @default(SCHEDULED)
   createdAt DateTime       @default(now()) @map("created_at")
   updatedAt DateTime       @updatedAt @map("updated_at")
@@ -160,6 +161,7 @@ model Showtime {
   room          Room           @relation(fields: [roomId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   showtimeSeats ShowtimeSeat[]
   bookings      Booking[]
+  reservations  Reservation[]
 
   @@index([movieId])
   @@index([roomId])
@@ -168,22 +170,28 @@ model Showtime {
 }
 
 model ShowtimeSeat {
-  id            String             @id @default(uuid())
-  showtimeId    String             @map("showtime_id")
-  seatId        String             @map("seat_id")
-  status        ShowtimeSeatStatus @default(AVAILABLE)
-  price         Decimal            @db.Decimal(10, 2)
-  heldByUserId  String?            @map("held_by_user_id")
-  holdExpiresAt DateTime?          @map("hold_expires_at")
-  createdAt     DateTime           @default(now()) @map("created_at")
-  updatedAt     DateTime           @updatedAt @map("updated_at")
+  id             String             @id @default(uuid())
+  showtimeId     String             @map("showtime_id")
+  seatId         String             @map("seat_id")
+  status         ShowtimeSeatStatus @default(AVAILABLE)
+  price          Decimal            @db.Decimal(10, 2)
+  reservationId  String?            @map("reservation_id")
+  ownerBookingId String?            @map("owner_booking_id")
+  heldByUserId   String?            @map("held_by_user_id")
+  holdExpiresAt  DateTime?          @map("hold_expires_at")
+  createdAt      DateTime           @default(now()) @map("created_at")
+  updatedAt      DateTime           @updatedAt @map("updated_at")
 
   showtime     Showtime      @relation(fields: [showtimeId], references: [id], onDelete: Cascade, onUpdate: Cascade)
   seat         Seat          @relation(fields: [seatId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   heldByUser   User?         @relation("HeldShowtimeSeats", fields: [heldByUserId], references: [id], onDelete: SetNull, onUpdate: Cascade)
   bookingSeats BookingSeat[]
+  reservation  Reservation?  @relation(fields: [reservationId], references: [id], onDelete: Restrict)
+  ownerBooking Booking?      @relation("OwnedSeats", fields: [ownerBookingId], references: [id], onDelete: Restrict)
 
   @@unique([showtimeId, seatId])
+  @@index([reservationId])
+  @@index([ownerBookingId])
   @@index([seatId])
   @@index([status])
   @@index([heldByUserId])
@@ -224,21 +232,25 @@ enum RefundStatus {
 }
 
 model Booking {
-  id          String        @id @default(uuid())
-  userId      String        @map("user_id")
-  showtimeId  String        @map("showtime_id")
-  bookingCode String        @unique @map("booking_code")
-  totalAmount Decimal       @db.Decimal(10, 2) @map("total_amount")
-  status      BookingStatus @default(PENDING)
-  expiresAt   DateTime?     @map("expires_at")
-  createdAt   DateTime      @default(now()) @map("created_at")
-  updatedAt   DateTime      @updatedAt @map("updated_at")
+  id            String        @id @default(uuid())
+  userId        String        @map("user_id")
+  showtimeId    String        @map("showtime_id")
+  bookingCode   String        @unique @map("booking_code")
+  totalAmount   Decimal       @map("total_amount") @db.Decimal(10, 2)
+  status        BookingStatus @default(PENDING)
+  expiresAt     DateTime?     @map("expires_at")
+  reservationId String?       @unique @map("reservation_id")
+  createdAt     DateTime      @default(now()) @map("created_at")
+  updatedAt     DateTime      @updatedAt @map("updated_at")
 
-  user         User          @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  showtime     Showtime      @relation(fields: [showtimeId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  bookingSeats BookingSeat[]
-  tickets      Ticket[]
-  payments     Payment[]
+  reservation    Reservation?    @relation(fields: [reservationId], references: [id], onDelete: Restrict)
+  ownedSeats     ShowtimeSeat[]  @relation("OwnedSeats")
+  outboxMessages OutboxMessage[]
+  user           User            @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  showtime       Showtime        @relation(fields: [showtimeId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  bookingSeats   BookingSeat[]
+  tickets        Ticket[]
+  payments       Payment[]
 
   @@index([userId])
   @@index([showtimeId])
@@ -250,7 +262,7 @@ model Booking {
 model BookingSeat {
   id             String   @id @default(uuid())
   bookingId      String   @map("booking_id")
-    showtimeSeatId String   @map("showtime_seat_id")
+  showtimeSeatId String   @map("showtime_seat_id")
   price          Decimal  @db.Decimal(10, 2)
   createdAt      DateTime @default(now()) @map("created_at")
 
@@ -258,9 +270,9 @@ model BookingSeat {
   showtimeSeat ShowtimeSeat @relation(fields: [showtimeSeatId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   ticket       Ticket?
 
-    @@unique([bookingId, showtimeSeatId])
-    @@index([showtimeSeatId])
-    @@map("booking_seats")
+  @@unique([bookingId, showtimeSeatId])
+  @@index([showtimeSeatId])
+  @@map("booking_seats")
 }
 
 model Ticket {
@@ -268,7 +280,7 @@ model Ticket {
   bookingId     String       @map("booking_id")
   bookingSeatId String       @unique @map("booking_seat_id")
   ticketCode    String       @unique @map("ticket_code")
-  qrCode        String?      @db.Text @map("qr_code")
+  qrCode        String?      @map("qr_code") @db.Text
   status        TicketStatus @default(VALID)
   createdAt     DateTime     @default(now()) @map("created_at")
   updatedAt     DateTime     @updatedAt @map("updated_at")
@@ -295,11 +307,22 @@ model Payment {
   createdAt         DateTime      @default(now()) @map("created_at")
   updatedAt         DateTime      @updatedAt @map("updated_at")
 
+  checkoutUrl    String?        @map("checkout_url") @db.Text
+  checkoutBank   String?        @map("checkout_bank")
+  protectUntil   DateTime?      @map("protect_until")
+  nextCheckAt    DateTime?      @map("next_check_at")
+  checkCount     Int            @default(0) @map("check_count")
+  reviewRequired Boolean        @default(false) @map("review_required")
+  leaseToken     String?        @map("lease_token")
+  leaseUntil     DateTime?      @map("lease_until")
+  events         PaymentEvent[]
+  checkoutKeys   CheckoutKey[]
+
   booking Booking @relation(fields: [bookingId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   refund  Refund?
 
   @@index([bookingId])
-  @@index([status])
+  @@index([status, nextCheckAt])
   @@map("payments")
 }
 
@@ -318,4 +341,82 @@ model Refund {
 
   @@index([status])
   @@map("refunds")
+}
+
+enum ReservationStatus {
+  ACTIVE
+  CONSUMED
+  RELEASED
+  EXPIRED
+}
+
+model Reservation {
+  id         String            @id @default(uuid())
+  userId     String            @map("user_id")
+  showtimeId String            @map("showtime_id")
+  startBy    DateTime          @map("start_by")
+  status     ReservationStatus @default(ACTIVE)
+  createdAt  DateTime          @default(now()) @map("created_at")
+  user       User              @relation(fields: [userId], references: [id], onDelete: Restrict)
+  showtime   Showtime          @relation(fields: [showtimeId], references: [id], onDelete: Restrict)
+  seats      ShowtimeSeat[]
+  booking    Booking?
+
+  @@index([status, startBy])
+  @@index([userId, showtimeId])
+  @@map("reservations")
+}
+
+model CheckoutKey {
+  id          String  @id @default(uuid())
+  bookingId   String  @map("booking_id")
+  key         String  @db.VarChar(100)
+  fingerprint String  @db.VarChar(64)
+  paymentId   String  @map("payment_id")
+  payment     Payment @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+
+  @@unique([bookingId, key])
+  @@map("checkout_keys")
+}
+
+model PaymentEvent {
+  id                String   @id @default(uuid())
+  paymentId         String   @map("payment_id")
+  source            String   @db.VarChar(30)
+  outcome           String   @db.VarChar(40)
+  responseCode      String?  @map("response_code")
+  transactionStatus String?  @map("transaction_status")
+  transactionNo     String?  @map("transaction_no")
+  createdAt         DateTime @default(now()) @map("created_at")
+  payment           Payment  @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+
+  @@index([paymentId, createdAt])
+  @@map("payment_events")
+}
+
+enum OutboxStatus {
+  PENDING
+  PROCESSING
+  SENT
+  DEAD
+  SKIPPED
+}
+
+model OutboxMessage {
+  id            String       @id @default(uuid())
+  dedupeKey     String       @unique @map("dedupe_key")
+  bookingId     String       @map("booking_id")
+  status        OutboxStatus @default(PENDING)
+  attempts      Int          @default(0)
+  nextAttemptAt DateTime     @default(now()) @map("next_attempt_at")
+  leaseToken    String?      @map("lease_token")
+  leaseUntil    DateTime?    @map("lease_until")
+  lastError     String?      @map("last_error") @db.VarChar(200)
+  createdAt     DateTime     @default(now()) @map("created_at")
+  sentAt        DateTime?    @map("sent_at")
+  booking       Booking      @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+
+  @@index([status, nextAttemptAt])
+  @@index([status, leaseUntil])
+  @@map("outbox_messages")
 }

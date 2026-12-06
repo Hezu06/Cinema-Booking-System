@@ -12,6 +12,7 @@ export const cancelBookingSchema = z.object({
 });
 
 export const createBookingSchema = z.object({
+  reservationId: uuidSchema,
   showtimeId: uuidSchema,
   showtimeSeatIds: z
     .array(uuidSchema, {
@@ -33,6 +34,7 @@ export const holdSeatsSchema = z.object({
 });
 
 export const releaseSeatsSchema = z.object({
+  reservationId: uuidSchema,
   showtimeId: uuidSchema,
   showtimeSeatIds: z.array(uuidSchema).optional(),
 });

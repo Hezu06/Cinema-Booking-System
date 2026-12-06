@@ -62,7 +62,7 @@ export class BrevoEmailGateway implements EmailService {
         }
         console.log("Status: Preserved & Logged locally to prevent cascading failure.");
         console.log("=======================================================\n");
-        return true;
+        return false;
     }
 
     private async executeRawBrevoCall(opts: SendMailInternalOptions): Promise<boolean> {
@@ -82,6 +82,7 @@ export class BrevoEmailGateway implements EmailService {
                 "Content-Type": "application/json",
                 "Accept": "application/json",
             },
+            signal: AbortSignal.timeout(2500),
             body: JSON.stringify({
                 sender: { name: "Sọt Phim Cinema", email: senderEmail },
                 to: [{ email: opts.to, name: opts.name }],
