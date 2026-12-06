@@ -21,6 +21,13 @@ import {
 import { expireStaleBookings } from "./booking-expiration.js";
 
 const paymentInclude = { refund: true } as const;
+
+/**
+ * VNPAY QueryDR code for "no transaction exists for this reference". Kept local so the
+ * repository does not depend on the gateway module (they sit on opposite sides of the
+ * data-access boundary); the value is asserted in the gateway's unit tests.
+ */
+const TRANSACTION_NOT_FOUND_RESPONSE_CODE = "91";
 type RawPayment = NonNullable<
   Awaited<
     ReturnType<
@@ -400,6 +407,100 @@ export class PrismaPaymentRepository implements PaymentRepository {
         payment: mapPayment(updated),
         newlyConfirmed,
       };
+    });
+  }
+
+  /**
+   * Releases a checkout the gateway has confirmed twice was never paid
+   * (`vnp_ResponseCode = "91"`, no transaction for this reference).
+   *
+   * Safety properties, in order of importance:
+   *  1. Only runs while the payment is still PENDING, under the lease this caller took.
+   *     A late IPN that already confirmed the booking flips the status to SUCCESS, so
+   *     this becomes a no-op instead of destroying a paid ticket.
+   *  2. Seats are released through `releaseOwnedSeats`, which scopes the update to
+   *     `ownerBookingId = this booking`, so no other booking's seats are touched.
+   *  3. A refund obligation is recorded if the payment somehow already carried money
+   *     (status SUCCESS/REFUND_PENDING), so a race can never silently swallow a charge.
+   */
+  async closeAbandonedPayment(data: {
+    paymentId: string;
+    leaseToken: string;
+  }): Promise<{ released: boolean; releasedSeatCount: number }> {
+    const context = await prisma.payment.findUnique({
+      where: { id: data.paymentId },
+      select: { booking: { select: { showtimeId: true } } },
+    });
+    if (!context) return { released: false, releasedSeatCount: 0 };
+
+    return withShowtimeLock(context.booking.showtimeId, async (tx) => {
+      const payment = await tx.payment.findUnique({
+        where: { id: data.paymentId },
+        include: { booking: true },
+      });
+      if (!payment) return { released: false, releasedSeatCount: 0 };
+
+      // A verified payment always wins over our "abandoned" conclusion: if a late IPN
+      // confirmed this booking, the status is SUCCESS and we must not touch the seats.
+      // Money that somehow reached the payment is recorded as a refund obligation.
+      if (payment.status === "SUCCESS" || payment.status === "REFUND_PENDING") {
+        await recordRefundObligation(
+          tx,
+          payment.id,
+          "Abandoned checkout closed after money was recorded",
+        );
+        return { released: false, releasedSeatCount: 0 };
+      }
+
+      // Only the lease holder may close the checkout, and only while it is unresolved.
+      // The lease token must match exactly: a null token means some other actor cleared
+      // it, so this worker no longer owns the decision.
+      if (payment.status !== "PENDING" || payment.leaseToken !== data.leaseToken)
+        return { released: false, releasedSeatCount: 0 };
+
+      await tx.payment.update({
+        where: { id: payment.id },
+        data: {
+          status: "FAILED",
+          responseCode: TRANSACTION_NOT_FOUND_RESPONSE_CODE,
+          leaseToken: null,
+          leaseUntil: null,
+          nextCheckAt: null,
+          reviewRequired: false,
+        },
+      });
+      await tx.paymentEvent.create({
+        data: {
+          paymentId: payment.id,
+          source: "QUERY",
+          outcome: "ABANDONED_CONFIRMED",
+          responseCode: TRANSACTION_NOT_FOUND_RESPONSE_CODE,
+        },
+      });
+
+      const booking = payment.booking;
+      // A booking that is already paid for must keep its seats regardless of what the
+      // stale payment row says. Only an unresolved booking may lose its hold.
+      if (booking.status !== "PENDING")
+        return { released: false, releasedSeatCount: 0 };
+
+      await tx.booking.update({
+        where: { id: booking.id },
+        data: {
+          status:
+            booking.expiresAt && booking.expiresAt > new Date()
+              ? "CANCELLED"
+              : "EXPIRED",
+        },
+      });
+      const releasedSeatCount = await releaseOwnedSeats(tx, booking.id);
+      if (booking.reservationId)
+        await tx.reservation.update({
+          where: { id: booking.reservationId },
+          data: { status: "RELEASED" },
+        });
+
+      return { released: true, releasedSeatCount };
     });
   }
 }

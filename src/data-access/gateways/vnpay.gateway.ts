@@ -73,7 +73,15 @@ const QUERY_RESPONSE_SIGNATURE_FIELDS = [
 ] as const;
 
 const FINAL_FAILED_TRANSACTION_STATUSES = new Set(["02", "07", "09"]);
-const RETRYABLE_QUERY_RESPONSE_CODES = new Set(["91", "94", "99"]);
+/**
+ * "Không tìm thấy giao dịch yêu cầu" — the gateway answered definitively that no
+ * transaction exists for this txnRef. This is what an abandoned checkout looks like,
+ * so it is reported as NOT_FOUND rather than UNKNOWN. It must NOT be in the retryable
+ * set: retrying it inside one call would only waste the attempt budget on a definitive
+ * answer. The caller decides whether to confirm it once more before releasing.
+ */
+const TRANSACTION_NOT_FOUND_RESPONSE_CODE = "91";
+const RETRYABLE_QUERY_RESPONSE_CODES = new Set(["94", "99"]);
 
 function encode(value: string): string {
   return encodeURIComponent(value).replace(/%20/g, "+");
@@ -460,6 +468,14 @@ export class VnpayGateway implements PaymentGateway {
     }
     if (responseCode === "00" && FINAL_FAILED_TRANSACTION_STATUSES.has(transactionStatus)) {
       return { outcome: "FINAL_FAILURE", data: callbackData, retryable: false };
+    }
+    if (responseCode === TRANSACTION_NOT_FOUND_RESPONSE_CODE) {
+      return {
+        outcome: "NOT_FOUND",
+        retryable: false,
+        responseCode,
+        message: common.message ?? "VNPAY reports no transaction for this reference",
+      };
     }
 
     return {

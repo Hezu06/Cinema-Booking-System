@@ -58,7 +58,7 @@ const EXPECTATIONS: Record<EvaluationProfile, Record<Scenario, ScenarioExpectati
     "success": { outcome: "SUCCESS", attemptsPerOperation: 1 },
     "failed-final": { outcome: "FINAL_FAILURE", attemptsPerOperation: 1 },
     "pending": { outcome: "UNKNOWN", attemptsPerOperation: 1 },
-    "query-not-found": { outcome: "UNKNOWN", attemptsPerOperation: 1 },
+    "query-not-found": { outcome: "NOT_FOUND", attemptsPerOperation: 1 },
     "invalid-signature": { outcome: "UNKNOWN", attemptsPerOperation: 1 },
     "http-400": { outcome: "UNKNOWN", attemptsPerOperation: 1 },
     "retry-429-once": { outcome: "UNKNOWN", attemptsPerOperation: 1 },
@@ -72,7 +72,7 @@ const EXPECTATIONS: Record<EvaluationProfile, Record<Scenario, ScenarioExpectati
     "success": { outcome: "SUCCESS", attemptsPerOperation: 1 },
     "failed-final": { outcome: "FINAL_FAILURE", attemptsPerOperation: 1 },
     "pending": { outcome: "UNKNOWN", attemptsPerOperation: 1 },
-    "query-not-found": { outcome: "UNKNOWN", attemptsPerOperation: 1 },
+    "query-not-found": { outcome: "NOT_FOUND", attemptsPerOperation: 1 },
     "invalid-signature": { outcome: "UNKNOWN", attemptsPerOperation: 1 },
     "http-400": { outcome: "UNKNOWN", attemptsPerOperation: 1 },
     "retry-429-once": { outcome: "SUCCESS", attemptsPerOperation: 2 },
@@ -89,7 +89,7 @@ const EXPECTATIONS: Record<EvaluationProfile, Record<Scenario, ScenarioExpectati
     "success": { outcome: "SUCCESS", attemptsPerOperation: 1 },
     "failed-final": { outcome: "FINAL_FAILURE", attemptsPerOperation: 1 },
     "pending": { outcome: "UNKNOWN", attemptsPerOperation: 1 },
-    "query-not-found": { outcome: "UNKNOWN", attemptsPerOperation: 1 },
+    "query-not-found": { outcome: "NOT_FOUND", attemptsPerOperation: 1 },
     "invalid-signature": { outcome: "UNKNOWN", attemptsPerOperation: 1 },
     "http-400": { outcome: "UNKNOWN", attemptsPerOperation: 1 },
     "retry-429-once": { outcome: "SUCCESS", attemptsPerOperation: 2 },
@@ -299,7 +299,7 @@ async function main(): Promise<void> {
       attemptsByTxnRef.clear();
       const gateway = createGateway(queryUrl);
       const latencies: number[] = [];
-      const outcomeCounts = { SUCCESS: 0, FINAL_FAILURE: 0, UNKNOWN: 0 };
+      const outcomeCounts = { SUCCESS: 0, FINAL_FAILURE: 0, UNKNOWN: 0, NOT_FOUND: 0 };
       const errorCodeCounts: Record<string, number> = {};
 
       for (let iteration = 0; iteration < ITERATIONS; iteration++) {
@@ -312,7 +312,9 @@ async function main(): Promise<void> {
         });
         latencies.push(performance.now() - startedAt);
         outcomeCounts[result.outcome]++;
-        if (result.outcome !== "UNKNOWN") {
+        // NOT_FOUND carries no callback payload by design: there is no transaction to
+        // describe, only the gateway's "no such transaction" answer.
+        if (result.outcome !== "UNKNOWN" && result.outcome !== "NOT_FOUND") {
           assert.equal(result.data.txnRef, txnRef);
         }
         const errorCode = (result as PaymentQueryResult & { errorCode?: string }).errorCode;
