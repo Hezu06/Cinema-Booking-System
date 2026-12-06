@@ -101,6 +101,16 @@ export interface BookingDetail extends Booking {
     transactionNo: string | null;
     createdAt: Date;
     updatedAt: Date;
+    /**
+     * Present for SePay payments: the transfer details the checkout screen shows. Null for
+     * VNPAY, whose payment is a redirect rather than an account to pay into.
+     */
+    virtualAccount?: {
+      orderCode: string | null;
+      accountNumber: string | null;
+      bank: string | null;
+      holder: string | null;
+    } | null;
     refund?: {
       id: string;
       refundCode: string;

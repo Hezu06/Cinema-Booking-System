@@ -21,13 +21,17 @@ import {
 } from "../../data-access/gateways/sepay.gateway.js";
 
 export class PaymentService {
-  // Keep constructor compatibility for existing container overrides. Automatic
-  // confirmation email is delivered exclusively by the transactional outbox.
+  // Automatic confirmation email is delivered exclusively by the transactional outbox.
   constructor(
     private readonly paymentRepository: PaymentRepository,
     private readonly paymentGateway: PaymentGateway,
     private readonly sepayGateway: SepayGateway,
-    _bookingRepository?: BookingRepository,
+    /**
+     * Optional so existing container overrides and tests keep working. Cancelling a
+     * checkout needs it to read the booking before asking the provider; without it that
+     * operation reports itself as unavailable rather than guessing.
+     */
+    private readonly bookingRepository?: BookingRepository,
     _emailService?: EmailService,
   ) {}
 
@@ -150,6 +154,155 @@ export class PaymentService {
     );
 
     return { handled: result.rspCode === "00", message: result.message };
+  }
+
+  /**
+   * Cancels a SePay checkout the customer walked away from, releasing the seats.
+   *
+   * Asks the provider *first* rather than trusting the local state. "The customer pressed
+   * back" is not evidence that no money moved: they may have transferred before returning,
+   * and the webhook may still be in flight. Closing on that assumption would refund a
+   * paying customer instead of giving them their ticket.
+   *
+   * Outcomes:
+   *   PAID            the transfer is confirmed — confirm the booking, never release.
+   *   UNKNOWN         we could not reach SePay — keep the checkout and its seats, because
+   *                   releasing on an unanswered question is the failure mode that loses
+   *                   customers' money.
+   *   NOT_PAID        the provider answered that nothing arrived — safe to close.
+   *
+   * The caller receives which of the three happened so the UI can say something true
+   * instead of a generic error.
+   */
+  async cancelSepayCheckout(
+    userId: string,
+    bookingId: string,
+  ): Promise<{
+    outcome: "CANCELLED" | "ALREADY_PAID" | "UNVERIFIABLE";
+    releasedSeatCount: number;
+    message: string;
+  }> {
+    if (!this.bookingRepository)
+      throw new ServiceUnavailableError("Không thể huỷ đơn lúc này");
+    const booking = await this.bookingRepository.findById(bookingId);
+    if (!booking) throw new NotFoundError("Không tìm thấy đơn đặt vé");
+    if (booking.userId !== userId)
+      throw new ForbiddenError("Bạn không có quyền thao tác trên đơn hàng này");
+
+    const pending = booking.payments?.find((payment) => payment.status === "PENDING");
+    // Nothing to cancel: the booking already reached a conclusion.
+    if (!pending)
+      return {
+        outcome: booking.status === "CONFIRMED" ? "ALREADY_PAID" : "CANCELLED",
+        releasedSeatCount: 0,
+        message:
+          booking.status === "CONFIRMED"
+            ? "Đơn đã được thanh toán"
+            : "Đơn không còn chờ thanh toán",
+      };
+
+    if (pending.method !== "SEPAY")
+      throw new BadRequestError(
+        "Chỉ hủy được lượt thanh toán chuyển khoản. Với VNPAY, hãy hoàn tất hoặc chờ hết hạn.",
+      );
+
+    // The provider only knows the 15-character order code, not our internal reference.
+    const orderCode = pending.virtualAccount?.orderCode;
+    if (!orderCode)
+      throw new BadRequestError("Đơn chưa có mã thanh toán để đối soát");
+
+    const probe = await this.sepayGateway.queryPayment({
+      txnRef: orderCode,
+      amount: pending.amount,
+      createdAt: new Date(pending.createdAt),
+    });
+
+    if (probe.outcome === "SUCCESS") {
+      // Money already moved: confirm rather than cancel, so the customer keeps their seat.
+      await this.paymentRepository.processCallback(
+        { ...probe.data, source: "QUERY" },
+        (code, index) => `${code}-${index + 1}`,
+      );
+      return {
+        outcome: "ALREADY_PAID",
+        releasedSeatCount: 0,
+        message: "Đã nhận được thanh toán — vé của bạn đã được xác nhận",
+      };
+    }
+
+    /**
+     * Decide what counts as "we could not learn the answer".
+     *
+     * SePay's `SEPAY_ORDER_PENDING` is not uncertainty: the provider found the order and
+     * reports it as awaiting transfer, which is a definitive "not paid yet". Treating it
+     * as unverifiable would block the customer from ever cancelling their own untouched
+     * checkout — they would wait out the timer with no way forward.
+     *
+     * What genuinely stays uncertain is anything where the provider did not answer:
+     * timeouts, network errors, 401s and orders missing from the list. Those keep the seats.
+     */
+    const unverifiable =
+      probe.outcome === "UNKNOWN" &&
+      probe.errorCode !== "SEPAY_ORDER_PENDING";
+
+    if (unverifiable) {
+      return {
+        outcome: "UNVERIFIABLE",
+        releasedSeatCount: 0,
+        message:
+          "Chưa xác minh được thanh toán. Hệ thống giữ ghế để tránh huỷ nhầm giao dịch đã chuyển tiền.",
+      };
+    }
+
+    // Provider answered that nothing was paid (order pending, cancelled or expired).
+    const leaseToken = `customer-cancel-${pending.id}`;
+    /**
+     * Claim the lease first. `closeAbandonedPayment` only acts for the current lease holder,
+     * because on the worker path that guard is what fences a stale process from acting on a
+     * row someone else already resolved. A customer cancellation has to take the lease for
+     * the same reason: it is just another actor making a decision about this row.
+     */
+    const claimed = await this.paymentRepository.claimReconciliationLease({
+      paymentId: pending.id,
+      leaseToken,
+    });
+    if (!claimed)
+      return {
+        outcome: "UNVERIFIABLE",
+        releasedSeatCount: 0,
+        message:
+          "Đơn đang được hệ thống đối soát. Vui lòng thử lại sau ít giây.",
+      };
+
+    const closed = await this.paymentRepository.closeAbandonedPayment({
+      paymentId: pending.id,
+      leaseToken,
+      evidence: {
+        source: "MANUAL",
+        outcome: "CLOSED_BY_CUSTOMER",
+        responseCode: "CUSTOMER_BACK_NAVIGATION",
+      },
+    });
+
+    if (!closed.released) {
+      // The provider said "not paid" but the row moved underneath us (a webhook confirmed
+      // it, say). Report the truth instead of claiming a cancellation that did not happen.
+      const current = await this.bookingRepository.findById(bookingId);
+      return {
+        outcome: current?.status === "CONFIRMED" ? "ALREADY_PAID" : "UNVERIFIABLE",
+        releasedSeatCount: 0,
+        message:
+          current?.status === "CONFIRMED"
+            ? "Đã nhận được thanh toán — vé của bạn đã được xác nhận"
+            : "Chưa huỷ được đơn. Vui lòng thử lại.",
+      };
+    }
+
+    return {
+      outcome: "CANCELLED",
+      releasedSeatCount: closed.releasedSeatCount,
+      message: "Đã huỷ đơn và giải phóng ghế",
+    };
   }
 
   async getBookingPayments(

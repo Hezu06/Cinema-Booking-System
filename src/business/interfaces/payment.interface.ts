@@ -36,7 +36,15 @@ export type PaymentQueryErrorCode =
   | "VNPAY_CIRCUIT_OPEN"
   | "VNPAY_CIRCUIT_TIMEOUT"
   | "VNPAY_INVALID_RESPONSE"
-  | "VNPAY_INVALID_SIGNATURE";
+  | "VNPAY_INVALID_SIGNATURE"
+  | "SEPAY_NOT_CONFIGURED"
+  | "SEPAY_HTTP_ERROR"
+  | "SEPAY_NETWORK_ERROR"
+  | "SEPAY_TIMEOUT"
+  /** The provider found the order and reports it as awaiting transfer: a definitive "not paid yet". */
+  | "SEPAY_ORDER_PENDING"
+  /** Absent from the first page of results — not proof of absence, so it stays uncertain. */
+  | "SEPAY_ORDER_NOT_LISTED";
 export type PaymentQueryResult =
   | {
       outcome: "UNKNOWN";
@@ -139,6 +147,11 @@ export interface PaymentRepository {
     data: ProcessPaymentCallbackData,
     ticketCodeGenerator: (bookingCode: string, index: number) => string,
   ): Promise<PaymentCallbackResult>;
+  /** Takes the reconciliation lease so the caller may close or resolve this payment. */
+  claimReconciliationLease(data: {
+    paymentId: string;
+    leaseToken: string;
+  }): Promise<boolean>;
   /**
    * Concludes that a checkout was never paid and returns its seats to inventory,
    * marking the payment FAILED and the booking EXPIRED, all under the showtime lock.

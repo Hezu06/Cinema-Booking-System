@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { Ticket, Clock, Trash2, Eye, ChevronRight, CreditCard } from 'lucide-react';
 import type { BookingDetail } from '../types';
 import { api } from '../api/client';
@@ -7,6 +7,7 @@ import { useAuth } from '../context/AuthContext';
 
 export const MyBookingsPage: React.FC = () => {
   const { isAuthenticated, openAuthModal } = useAuth();
+  const navigate = useNavigate();
   const [bookings, setBookings] = useState<BookingDetail[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'PENDING' | 'CONFIRMED' | 'CANCELLED'>('ALL');
@@ -78,7 +79,26 @@ export const MyBookingsPage: React.FC = () => {
     }
   };
 
+  /**
+   * Resumes payment for a pending booking.
+   *
+   * Branches on the provider the booking already uses. A booking mid-transfer cannot be
+   * "resumed" through VNPAY: the customer has a virtual account in hand, so sending them to
+   * a card page would abandon a transfer they may already have made. Instead they are taken
+   * back to the checkout screen that shows those details.
+   */
   const handlePayBooking = async (bookingId: string) => {
+    const booking = bookings.find((item) => item.id === bookingId);
+    const pendingPayment = booking?.payments?.find((payment) => payment.status === 'PENDING');
+
+    if (pendingPayment?.method === 'SEPAY') {
+      sessionStorage.setItem('ticketor_pending_booking_id', bookingId);
+      // The showtime id is on the booking, which the lookup above guarantees exists when a
+      // pending payment was found.
+      navigate(`/booking/${booking!.showtimeId}/payment`);
+      return;
+    }
+
     setPayingId(bookingId);
     try {
       const res = await api.createVnpayPayment(bookingId);
@@ -119,11 +139,16 @@ export const MyBookingsPage: React.FC = () => {
     if (statusFilter === 'ALL') return true;
     return b.status === statusFilter;
   });
-  const activePendingBookings = bookings.filter((booking) =>
-    booking.status === 'PENDING'
-    && !!booking.expiresAt
-    && new Date(booking.expiresAt).getTime() > now
-  );
+  /**
+   * Every pending booking, including ones whose hold window already closed.
+   *
+   * The expired-hold case is deliberately included: that is exactly when a customer needs
+   * to resume or cancel, because the payment may have been in flight when the timer ran
+   * out. Filtering on `expiresAt > now` hid precisely the orders that needed attention,
+   * and with a status filter applied they were absent from the history list too — leaving
+   * a payment in progress with no page that would show it.
+   */
+  const activePendingBookings = bookings.filter((booking) => booking.status === 'PENDING');
 
   const formatRemaining = (expiresAt?: string | null) => {
     if (!expiresAt) return '00:00';

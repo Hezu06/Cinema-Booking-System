@@ -145,6 +145,17 @@ function mapBookingDetail(raw: RawBooking): BookingDetail {
       transactionNo: payment.transactionNo,
       createdAt: payment.createdAt,
       updatedAt: payment.updatedAt,
+      // The checkout screen needs the account details to render the transfer panel, and
+      // the booking list needs them to offer "resume payment" on a pending order.
+      virtualAccount:
+        payment.method === "SEPAY"
+          ? {
+              orderCode: payment.sepayOrderCode,
+              accountNumber: payment.virtualAccountNumber,
+              bank: payment.virtualAccountBank,
+              holder: payment.virtualAccountHolder,
+            }
+          : null,
       refund: payment.refund
         ? {
             id: payment.refund.id,

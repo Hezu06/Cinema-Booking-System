@@ -183,6 +183,20 @@ export const api = {
       headers: { 'Idempotency-Key': checkoutKey(bookingId, 'SEPAY') },
       body: JSON.stringify({ bookingId }),
     }),
+  /**
+   * Cancels a pending transfer checkout.
+   *
+   * The server asks the provider before releasing anything, so the outcome distinguishes
+   * "seats released" from "the transfer was already made" and from "could not verify, so
+   * the seats are deliberately still held".
+   */
+  cancelSepayCheckout: (bookingId: string) =>
+    request<{
+      outcome: 'CANCELLED' | 'ALREADY_PAID' | 'UNVERIFIABLE';
+      releasedSeatCount: number;
+    }>(`/payments/sepay/booking/${bookingId}/cancel`, {
+      method: 'POST',
+    }),
   getBookingPayments: (bookingId: string) =>
     request<Payment[]>(`/payments/booking/${bookingId}`),
   // ==========================================

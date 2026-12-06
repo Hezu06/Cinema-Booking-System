@@ -608,6 +608,33 @@ export class PrismaPaymentRepository implements PaymentRepository {
   }
 
   /**
+   * Takes the reconciliation lease on a payment so the caller may then act on it.
+   *
+   * `closeAbandonedPayment` requires the actor to hold the lease, which is what fences a
+   * stale worker from resolving a row someone else already handled. Interactive
+   * cancellations need the same protection, so they lease the row first — unless a worker
+   * is already holding it, in which case the caller is told to try again rather than racing.
+   */
+  async claimReconciliationLease(data: {
+    paymentId: string;
+    leaseToken: string;
+  }): Promise<boolean> {
+    const now = new Date();
+    const result = await prisma.payment.updateMany({
+      where: {
+        id: data.paymentId,
+        status: "PENDING",
+        OR: [{ leaseUntil: null }, { leaseUntil: { lte: now } }],
+      },
+      data: {
+        leaseToken: data.leaseToken,
+        leaseUntil: new Date(now.getTime() + 60_000),
+      },
+    });
+    return result.count > 0;
+  }
+
+  /**
    * Releases a checkout that is known not to be paid, returning its seats.
    *
    * Two callers, two kinds of evidence:

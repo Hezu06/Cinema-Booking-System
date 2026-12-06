@@ -109,4 +109,21 @@ export class PaymentController {
     );
     return response.status(200).json({ success: true, message: result.message });
   });
+  /**
+   * Cancels an abandoned SePay checkout at the customer's request.
+   *
+   * The response always states which of the three outcomes happened, because they need
+   * different UI: cancelled (go back to seats), already paid (go to the ticket), and
+   * unverifiable (stay put — the seats are deliberately still held).
+   */
+  cancelSepayCheckout = asyncHandler(async (request: Request, response: Response) => {
+    const user = (request as AuthenticatedRequest).user;
+    const bookingId = (request.params as { bookingId: string }).bookingId;
+    const result = await this.paymentService.cancelSepayCheckout(user.userId, bookingId);
+    return response.status(200).json({
+      success: true,
+      message: result.message,
+      data: result,
+    });
+  });
 }

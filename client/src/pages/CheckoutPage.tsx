@@ -131,9 +131,59 @@ export const CheckoutPage: React.FC = () => {
     return () => clearInterval(timer);
   }, [bookingDraft?.holdExpiresAt]);
 
-  const handleReturnToSeats = () => {
-    const id = routeShowtimeId || showtimeIdRef.current;
-    navigate(id ? `/booking/${id}` : '/');
+  /**
+   * Leaves the checkout, cancelling the pending transfer first when there is one.
+   *
+   * The server asks SePay whether money arrived before releasing anything, so this is not
+   * an unconditional abandon: if the transfer was already made, the booking is confirmed
+   * and the customer goes to the ticket instead of back to seat selection. If the provider
+   * cannot be reached, the seats stay held and the customer is told why.
+   */
+  const handleReturnToSeats = async () => {
+    const bookingId = virtualPayment?.bookingId || knownBookingId.current;
+    const targetShowtime = routeShowtimeId || showtimeIdRef.current;
+
+    if (bookingId && (virtualPayment || status.pendingPayment)) {
+      setIsSubmitting(true);
+      try {
+        const result = await api.cancelSepayCheckout(bookingId);
+        const outcome = result.data?.outcome;
+
+        if (outcome === 'ALREADY_PAID') {
+          sessionStorage.removeItem('ticketor_booking_draft');
+          sessionStorage.removeItem('ticketor_pending_booking_id');
+          setError(result.message || 'Đã nhận được thanh toán');
+          navigate(`/ticket/${bookingId}`);
+          return;
+        }
+
+        if (outcome === 'UNVERIFIABLE') {
+          // Keeping the seats is the safe outcome; stay so the customer can retry or wait.
+          setError(
+            result.message ||
+              'Chưa xác minh được thanh toán. Ghế vẫn được giữ để tránh huỷ nhầm giao dịch đã chuyển tiền.',
+          );
+          return;
+        }
+
+        sessionStorage.removeItem('ticketor_booking_draft');
+        sessionStorage.removeItem('ticketor_pending_booking_id');
+        setVirtualPayment(null);
+        setActiveBooking(null);
+        knownBookingId.current = null;
+      } catch (err) {
+        // Cancellation itself failed; report it rather than silently navigating away, so the
+        // customer knows their seats may still be held.
+        setError(
+          err instanceof Error ? err.message : 'Không huỷ được đơn. Vui lòng thử lại.',
+        );
+        return;
+      } finally {
+        setIsSubmitting(false);
+      }
+    }
+
+    navigate(targetShowtime ? `/booking/${targetShowtime}` : '/');
   };
 
   if (!bookingDraft || (!user && !authLoading)) {
@@ -266,6 +316,7 @@ export const CheckoutPage: React.FC = () => {
     const bookingId = virtualPayment?.bookingId || knownBookingId.current;
     if (!bookingId || checkingStatus) return;
     setCheckingStatus(true);
+    setError(null);
     try {
       const response = await api.getBookingById(bookingId);
       if (response.success && response.data) {
@@ -275,10 +326,24 @@ export const CheckoutPage: React.FC = () => {
           sessionStorage.removeItem('ticketor_booking_draft');
           sessionStorage.removeItem('ticketor_pending_booking_id');
           navigate(`/ticket/${fresh.id}`, { state: { booking: fresh } });
+          return;
+        }
+        /**
+         * Still pending: say so instead of leaving the button looking inert. The customer
+         * needs to know the check actually ran, otherwise they press it repeatedly and
+         * assume the page is broken.
+         */
+        if (fresh.status === 'PENDING') {
+          setError(
+            'Chưa nhận được thanh toán. Sau khi chuyển khoản, hệ thống cần vài giây để xác nhận — hãy thử lại sau ít phút.',
+          );
+        } else {
+          setError(`Đơn đang ở trạng thái ${fresh.status}. Vui lòng kiểm tra lịch sử đặt vé.`);
         }
       }
     } catch (err) {
       console.error('Failed to check transfer status:', err);
+      setError('Không kiểm tra được trạng thái thanh toán. Vui lòng thử lại.');
     } finally {
       setCheckingStatus(false);
     }

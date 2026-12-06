@@ -35,6 +35,19 @@ paymentRouter.post(
   container.paymentController.createSepayPayment,
 );
 
+/**
+ * Customer-initiated cancellation of a transfer checkout.
+ *
+ * Asks the provider whether the money arrived before releasing anything, so pressing
+ * "back" cannot cancel a payment that was already made.
+ */
+paymentRouter.post(
+  "/sepay/booking/:bookingId/cancel",
+  authMiddleware,
+  validateRequest({ params: paymentBookingParamSchema }),
+  container.paymentController.cancelSepayCheckout,
+);
+
 paymentRouter.get(
   "/booking/:bookingId",
   authMiddleware,
