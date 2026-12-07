@@ -32,7 +32,8 @@
     "test:health-resilience": "tsx scripts/test-health-and-resilience.ts",
     "test:expiration": "tsx scripts/test-expiration.ts",
     "test:sepay-resilience": "tsx scripts/test-sepay-resilience.ts",
-    "test:outbox": "tsx scripts/test-outbox.ts"
+    "test:outbox": "tsx scripts/test-outbox.ts",
+    "test:retry": "tsx scripts/test-retry.ts"
   },
   "repository": {
     "type": "git",

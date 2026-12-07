@@ -75,8 +75,20 @@ async function runVerification() {
       }
     }
 
+    /**
+     * Assert, do not merely report.
+     *
+     * This block used to `console.warn` when the limiter never fired and then fall through to
+     * `process.exit(0)`. That made the test incapable of failing: with the auth limiter
+     * sabotaged to `limit: 100000` — i.e. rate limiting completely broken — the run printed a
+     * warning and still exited 0. A test that cannot go red proves nothing, so the outcomes are
+     * now assertions.
+     */
     if (!hit429) {
-      console.warn("⚠️ Rate Limiter chưa chặn ở request #6.");
+      throw new Error(
+        "Rate limiter never returned 429 within 6 requests on /api/auth/login (limit is 5/min). " +
+          "Either the limiter is broken or the store is not shared.",
+      );
     }
 
     // Test Cache-Aside on GET /api/movies
@@ -96,14 +108,47 @@ async function runVerification() {
     const cachedInRedis = await client.get("movies:all");
     console.log(`  ✓ Checked Redis key 'movies:all' exists in Redis: ${cachedInRedis !== null}`);
 
+    /**
+     * Assert only what this test can actually establish.
+     *
+     * It is tempting to assert "cache hit is faster than miss", but on a local run both
+     * requests travel the same short path and the difference is a few milliseconds of noise
+     * (measured: 113.9 ms miss vs 110.1 ms hit, ~3%). That assertion would be flaky, not
+     * meaningful, and a flaky test is worse than none. What *is* checkable is the mechanism:
+     * the key is written, and both responses carry the same payload — so a cache serving stale
+     * or truncated data gets caught. Cache-path latency is measured by the load benchmark
+     * instead (benchmarks/README.md), which is where it belongs.
+     */
+    if (cachedInRedis === null) {
+      throw new Error(
+        "GET /api/movies did not populate 'movies:all' in Redis, so cache-aside is not writing.",
+      );
+    }
+    if (!data1 || !data2) {
+      throw new Error("GET /api/movies returned no body on one of the two requests.");
+    }
+    if (JSON.stringify(data1) !== JSON.stringify(data2)) {
+      throw new Error(
+        "Cached response differs from the uncached one — the cache is serving different data.",
+      );
+    }
+
   } finally {
+    /**
+     * Cleanup only — never `process.exit(0)` here.
+     *
+     * The original version ended this block with `process.exit(0)`. A `finally` runs before an
+     * exception escapes, so that call terminated the process with success *even when an
+     * assertion inside the `try` had just thrown*. Adding asserts without removing it changed
+     * nothing: the sabotaged limiter still exited 0. Cleanup must not decide the verdict; the
+     * outcome is decided by whether the `try` block threw, which the `.catch` below handles.
+     */
     server.close();
     await closeRedis();
     await prisma.$disconnect();
     console.log("\n===============================================================");
     console.log("🏁 VERIFICATION COMPLETED!");
     console.log("===============================================================");
-    process.exit(0);
   }
 }
 
