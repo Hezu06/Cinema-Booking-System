@@ -347,7 +347,10 @@ code(
     """
 import signal
 
-LOG_PATH = WORK_ROOT / "server.log"
+# Log tách theo label: dùng một file thì lần chạy sau ghi đè lần trước, và khi cần chẩn
+# đoán "lần before có kết nối Redis không" thì log đã bị after xoá mất.
+# Dùng LABEL (đặt ở cell cấu hình) chứ không phải BENCH_LABEL — biến kia chỉ có ở cell sau.
+LOG_PATH = WORK_ROOT / f"server_{LABEL}.log"
 SERVER_PID = None
 SERVER_PROCESS = None
 
@@ -397,6 +400,25 @@ def start_server():
     \"\"\"Khởi động server, chờ /health, lưu PID.\"\"\"
     global SERVER_PID, SERVER_PROCESS
     stop_server()
+
+    # Chờ port thực sự trống trước khi spawn.
+    #
+    # stop_server() gọi terminate() và wait(), nhưng trên Linux process con có thể còn giữ
+    # socket trong lúc thoát. Nếu spawn ngay, process mới nhận EADDRINUSE, chết, trong khi
+    # process CŨ vẫn trả /health 200 — notebook tưởng server mới đã sẵn sàng, đọc log rỗng
+    # của process đã chết, và báo "không thấy Redis" trong khi Redis hoàn toàn bình thường.
+    import socket as _socket
+    for _ in range(100):
+        with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as _probe:
+            _probe.settimeout(0.3)
+            if _probe.connect_ex(("127.0.0.1", PORT)) != 0:
+                break
+        time.sleep(0.1)
+    else:
+        raise SystemExit(
+            f"Port {PORT} vẫn bị chiếm sau 10s. Một process cũ chưa thoát — dừng nó trước "
+            f"khi đo (trên Kaggle: !pkill -f 'node dist/src/server.js')."
+        )
 
     env = os.environ.copy()
     env["PORT"] = str(PORT)
@@ -453,13 +475,48 @@ def start_server():
             import urllib.request
             with urllib.request.urlopen(f"{BASE_URL}/health", timeout=3) as response:
                 if response.status == 200:
-                    print("health: 200 — server sẵn sàng sau", round(time.time() - (deadline - 90), 1), "s")
-                    # Đọc log để xác nhận Redis thật sự kết nối. Server vẫn chạy được khi
-                    # Redis hỏng (cache bypass), nên "health 200" không đủ để kết luận.
+                    elapsed = round(time.time() - (deadline - 90), 1)
+                    print(f"health: 200 — server sẵn sàng sau {elapsed}s")
+
+                    # health 200 chỉ nói "có ai đó trả lời", không nói "process mình vừa
+                    # spawn trả lời". Nếu một instance cũ còn giữ port, request này tới
+                    # instance đó, log của process mới rỗng, và mọi kết luận rút ra từ log
+                    # đều sai. Kiểm tra log có nội dung của chính process này không.
                     log_text = LOG_PATH.read_text(encoding="utf-8", errors="replace")
+                    if f"running on port {PORT}" not in log_text:
+                        raise SystemExit(chr(10).join([
+                            f"health trả 200 nhưng log của pid {process.pid} không có dòng khởi động.",
+                            "Nghĩa là request đang được trả bởi một process CŨ còn giữ port,",
+                            "không phải process vừa spawn. Dừng process cũ rồi chạy lại:",
+                            "  !pkill -f 'node dist/src/server.js'",
+                            f"Log: {LOG_PATH}",
+                        ]))
                     if os.environ.get("CBS_NO_REDIS") != "1":
-                        if "Redis connection established and ready" in log_text:
+                        # Chỉ áp dụng cho commit CÓ Redis client. "before" (99a7c56) không
+                        # có src/infrastructure/cache, nên nó không thể và không cần kết nối
+                        # Redis — cảnh báo ở đó là sai và làm người đọc tưởng phép đo hỏng.
+                        has_redis_client = (REPO_DIR / "src" / "infrastructure" / "cache" / "redis.client.ts").exists()
+                        if not has_redis_client:
+                            print("Redis: commit này không có Redis client (cache chưa tồn tại) — bỏ qua kiểm tra.")
+                        else:
+                            # Redis kết nối bất đồng bộ sau khi HTTP server đã mở, nên
+                            # /health 200 không có nghĩa log đã ghi xong. Chờ tối đa 15s cho
+                            # tới khi thấy dòng ready, thay vì đọc log một lần rồi kết luận.
+                            for _ in range(150):
+                                log_text = LOG_PATH.read_text(encoding="utf-8", errors="replace")
+                                if ("Redis connection established and ready" in log_text
+                                        or "REDIS_URL is not set" in log_text):
+                                    break
+                                time.sleep(0.1)
+
+                        if has_redis_client and "Redis connection established and ready" in log_text:
                             print("Redis: đã kết nối và ready ✓")
+                        elif has_redis_client and "REDIS_URL is not set" in log_text:
+                            print(chr(10).join([
+                                "CẢNH BÁO: server báo REDIS_URL không được set.",
+                                "  Biến đã có trong Python nhưng không tới được process con.",
+                                "  Cache sẽ là no-op và phép so sánh không đo được tác dụng của nó.",
+                            ]))
                         else:
                             # chr(10).join thay vì escape xuống dòng trong literal: đây là
                             # chuỗi lồng trong string của builder, escape sẽ bị lớp ngoài
