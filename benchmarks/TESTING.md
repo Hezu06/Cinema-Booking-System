@@ -1,516 +1,498 @@
-# Kiểm thử — toàn bộ test của dự án
+# Kiểm thử
 
-Tài liệu này là điểm vào duy nhất cho câu hỏi *"hệ thống đã được kiểm chứng những gì?"*.
-Nó liệt kê mọi test đang có, mỗi test **chứng minh điều gì**, chạy bằng lệnh nào, và — quan
-trọng nhất — **những gì cố ý không được test, hoặc test yếu**.
+Danh sách toàn bộ test của dự án: mỗi test kiểm tra cái gì, chạy bằng lệnh nào, và — phần hay bị
+bỏ qua nhất — test nào thực sự đáng tin, test nào chỉ tỏ ra đáng tin.
 
-Benchmark hiệu năng (RPS, latency, CPU/RAM) nằm ở [README.md](README.md), không ở đây.
+Hiệu năng (RPS, độ trễ, CPU, RAM) là chuyện khác, xem [README.md](README.md).
 
 ---
 
 ## Mục lục
 
-- [1. Cách đọc tài liệu này](#1-cách-đọc-tài-liệu-này)
-- [2. Chạy nhanh: lệnh gộp](#2-chạy-nhanh-lệnh-gộp)
-- [3. Bảng tổng hợp toàn bộ test](#3-bảng-tổng-hợp-toàn-bộ-test)
-- [4. Nhóm A — Kiểm chứng tính đúng đắn nghiệp vụ](#4-nhóm-a--kiểm-chứng-tính-đúng-đắn-nghiệp-vụ)
-  - [4.1 Thanh toán & đối soát](#41-thanh-toán--đối-soát)
-  - [4.2 Giữ ghế, đặt vé, tranh chấp](#42-giữ-ghế-đặt-vé-tranh-chấp)
-  - [4.3 Hàng đợi outbox](#43-hàng-đợi-outbox)
-- [5. Nhóm B — Kiểm chứng pattern hạ tầng](#5-nhóm-b--kiểm-chứng-pattern-hạ-tầng)
-  - [5.1 Circuit Breaker](#51-circuit-breaker)
-  - [5.2 Retry + backoff + jitter](#52-retry--backoff--jitter)
-  - [5.3 Rate limiting & throttling](#53-rate-limiting--throttling)
-  - [5.4 Cache-aside](#54-cache-aside)
-  - [5.5 Health & readiness](#55-health--readiness)
-- [6. Nhóm C — Benchmark hiệu năng](#6-nhóm-c--benchmark-hiệu-năng)
-- [7. Lỗ hổng đã biết — đọc trước khi tin vào "tất cả đã pass"](#7-lỗ-hổng-đã-biết--đọc-trước-khi-tin-vào-tất-cả-đã-pass)
-- [8. Nguyên tắc viết test trong dự án này](#8-nguyên-tắc-viết-test-trong-dự-án-này)
-- [9. Lịch sử: test nào được thêm vì bug nào](#9-lịch-sử-test-nào-được-thêm-vì-bug-nào)
+- [Đọc file này thế nào](#đọc-file-này-thế-nào)
+- [Chạy thử](#chạy-thử)
+- [Bảng tổng hợp](#bảng-tổng-hợp)
+- [Test nghiệp vụ: tiền và ghế](#test-nghiệp-vụ-tiền-và-ghế)
+  - [Thanh toán và đối soát](#thanh-toán-và-đối-soát)
+  - [Giữ ghế, đặt vé, tranh chấp](#giữ-ghế-đặt-vé-tranh-chấp)
+  - [Hàng đợi gửi email (outbox)](#hàng-đợi-gửi-email-outbox)
+- [Test hạ tầng: khi provider sập hoặc tải tăng](#test-hạ-tầng-khi-provider-sập-hoặc-tải-tăng)
+  - [Circuit breaker](#circuit-breaker)
+  - [Thử lại (retry)](#thử-lại-retry)
+  - [Giới hạn tần suất](#giới-hạn-tần-suất)
+  - [Cache](#cache)
+  - [Health check](#health-check)
+- [Benchmark hiệu năng](#benchmark-hiệu-năng)
+- [Những chỗ còn hở](#những-chỗ-còn-hở)
+- [Kinh nghiệm viết test của dự án này](#kinh-nghiệm-viết-test-của-dự-án-này)
+- [Test nào ra đời vì bug nào](#test-nào-ra-đời-vì-bug-nào)
 
 ---
 
-## 1. Cách đọc tài liệu này
+## Đọc file này thế nào
 
-> ⚠️ **Tài liệu này mô tả toàn bộ test của dự án, nhưng chúng không nằm cùng một branch.**
-> Một số `npm run …` bên dưới sẽ báo `Cannot find module` nếu bạn đang ở `develop` — không phải
-> lỗi, mà là test đó chưa merge. Cột **Branch** ở [bảng tổng hợp](#3-bảng-tổng-hợp-toàn-bộ-test)
-> cho biết test nào ở đâu. Xem thêm [mục 9](#9-lịch-sử-test-nào-được-thêm-vì-bug-nào).
+Mỗi test ghi bốn thứ: **chạy bằng lệnh gì**, **nó kiểm tra điều gì**, **cần chuẩn bị gì**, và
+**đã ai thử làm hỏng nó chưa**.
 
-Mỗi test được ghi theo năm thông tin:
+Cột cuối là quan trọng nhất. Test nào cũng xanh khi code đúng — điều đáng hỏi là khi code *sai*
+thì nó có báo không. Một test không bao giờ báo sai thì không bảo vệ được gì, dù nó chạy xanh
+mỗi ngày.
 
-| Cột | Ý nghĩa |
+Cách mình kiểm chứng: cố ý phá code, chạy test, xem nó có báo lỗi thật không, rồi khôi phục code.
+Trong bảng dưới mình ghi lại đã phá cái gì.
+
+Ba mức:
+
+| Ghi trong bảng | Nghĩa là |
 |---|---|
-| **Lệnh** | Chạy đúng lệnh này, không tự đoán |
-| **Chứng minh** | Bất biến cụ thể mà test khoá lại |
-| **Nền** | Cần gì: DB thật, HTTP server, hay thuần unit |
-| **Branch** | Test nằm ở branch nào (`develop` = đã merge) |
-| **Đỏ được?** | Test này đã từng được chứng minh là *có thể thất bại* chưa |
+| **Đã thử phá** | Cố ý làm hỏng code, test báo lỗi đúng chỗ, rồi khôi phục |
+| **Chạy trên code cũ** | Chạy test với bản code trước khi sửa, nó báo lỗi — chứng minh test bắt được bug thật |
+| **Chưa thử** | Test xanh, nhưng chưa ai chứng minh nó biết báo lỗi |
 
-Cột cuối là cột quan trọng nhất và thường bị bỏ qua. Một test luôn xanh vì nó không thể đỏ
-**không chứng minh gì cả** — xem [mục 8](#8-nguyên-tắc-viết-test-trong-dự-án-này).
-
-Ba mức "đỏ được":
-
-- **Đã sabotage** — đã cố ý phá code để xác nhận test đỏ, rồi khôi phục.
-- **Chạy trên code cũ** — đã chạy với bản code trước khi sửa, xác nhận đỏ đúng chỗ.
-- **Chưa kiểm chứng** — test xanh nhưng chưa ai chứng minh nó có thể đỏ.
+Hiện tại cả 13 test đều đã được kiểm chứng theo một trong hai cách đầu.
 
 ---
 
-## 2. Chạy nhanh: lệnh gộp
+## Chạy thử
+
+Nhóm nhanh, không cần database hay server ngoài:
 
 ```bash
-# Nhanh, không cần DB / server ngoài (unit + mock server nội bộ)
 npm run test:retry
 npm run test:vnpay
 npm run test:sepay-resilience
-
-# Cần Redis trong .env
-npm run test:rate-limit-and-cache
-npm run test:ingress
-
-# Cần DB thật — đọc kỹ cảnh báo an toàn trước
-npm run test:data-integrity     # ghi vào cinema_bench, tự dọn
-npm run test:outbox             # ghi vào cinema_bench, tự dọn
-npm run test:expiration         # rollback transaction, không lưu gì
-npm run test:abandoned-checkout # mock QueryDR, không cần DB ghi
-
-# Circuit breaker (mock server nội bộ)
 npm run test:all-circuit-breakers
 npm run test:google-circuit-breaker
 npm run test:health-resilience
-PAYMENT_RESILIENCE_PROFILE=G2 npm run test:payment-resilience   # xem cảnh báo ở mục 7.1
 ```
 
-> ⚠️ **Đừng chạy `scripts/test-email-verification.ts`.** Nó **ghi user thật vào DB production**
-> và **gửi email thật qua Brevo**. Không có npm entry, và đó là chủ ý. Xem [mục 7.4](#74-test-email-verification-ghi-vào-production).
+Nhóm cần Redis trong `.env`:
+
+```bash
+npm run test:rate-limit-and-cache
+npm run test:ingress
+```
+
+Nhóm cần database thật — đọc cảnh báo bên dưới trước:
+
+```bash
+npm run test:data-integrity      # ghi vào cinema_bench, tự dọn
+npm run test:outbox              # ghi vào cinema_bench, tự dọn
+npm run test:expiration          # không lưu gì, chạy trong transaction rồi rollback
+npm run test:abandoned-checkout  # dùng server giả, không cần DB ghi
+```
+
+RIêng `test:payment-resilience` cần đặt biến môi trường mới kiểm tra được circuit breaker:
+
+```bash
+PAYMENT_RESILIENCE_PROFILE=G2 npm run test:payment-resilience
+```
+
+> **Đừng chạy `scripts/test-email-verification.ts`.** File này tạo user thật trong database
+> production và gửi email thật qua Brevo. Nó cố tình không có lệnh npm nào — xem
+> [mục còn hở](#test-email-verification-ghi-vào-production).
 
 ---
 
-## 3. Bảng tổng hợp toàn bộ test
+## Bảng tổng hợp
 
-| # | Test | Lệnh | Branch | Trạng thái | Đỏ được? |
-|---|---|---|---|---|---|
-| 1 | Retry/backoff/jitter | `test:retry` | `test/hezu/retry-backoff-deadline` | 22/22 | ✅ đã sabotage 3 cơ chế |
-| 2 | VNPAY URL signing | `test:vnpay` | `develop` | pass | ✅ sabotage bỏ `×100` → exit 1 |
-| 3 | SePay breaker + webhook | `test:sepay-resilience` | `fix/hezu/sepay-breaker-never-opens` | 23/23 | ✅ chạy trên code cũ: 19/23 |
-| 4 | Circuit breaker toàn hệ | `test:all-circuit-breakers` | `develop` | pass | ✅ sabotage breaker không trip → exit 1 |
-| 5 | Google breaker | `test:google-circuit-breaker` | `develop` | pass | ✅ sabotage breaker không trip → exit 1 |
-| 6 | Payment resilience G0/G1/G2 | `PAYMENT_RESILIENCE_PROFILE=G2` | `develop` | pass | ✅ G2 assert breaker OPEN |
-| 7 | Health & readiness | `test:health-resilience` | `develop` | pass | ✅ sabotage readiness luôn READY → exit 1 |
-| 8 | Ingress & throttling | `test:ingress` | `develop` | pass | ✅ sabotage tắt gatekeeper secret → exit 1 |
-| 9 | Rate limit & cache | `test:rate-limit-and-cache` | `develop` | pass | ✅ **đã sửa** — xem 7.3 |
-| 10 | Abandoned checkout | `test:abandoned-checkout` | `develop` | 11/11 | ✅ mock 91 vs 99 |
-| 11 | Expiration | `test:expiration` | `develop` | 11/11 | ✅ chạy trên code cũ |
-| 12 | Toàn vẹn dữ liệu | `test:data-integrity` | `feat/hezu/data-integrity-test` | 20/20 | ✅ phá 6/6 sweep |
-| 13 | Outbox lease/fencing | `test:outbox` | `test/hezu/outbox-lease-fencing` | 20/20 | ✅ đã sabotage 3 cơ chế |
+| # | Test | Lệnh | Cần gì | Đã kiểm chứng chưa |
+|---|---|---|---|---|
+| 1 | Thử lại có giới hạn | `test:retry` | không cần gì | Đã thử phá 3 cách |
+| 2 | Ký URL thanh toán VNPAY | `test:vnpay` | không cần gì | Đã thử phá: bỏ nhân 100 |
+| 3 | Circuit breaker SePay | `test:sepay-resilience` | server giả | Chạy trên code cũ: 19/23 |
+| 4 | Circuit breaker toàn hệ thống | `test:all-circuit-breakers` | server giả | Đã thử phá: breaker không mở |
+| 5 | Circuit breaker Google | `test:google-circuit-breaker` | server giả | Đã thử phá: breaker không mở |
+| 6 | Thanh toán qua 3 giai đoạn | `PAYMENT_RESILIENCE_PROFILE=G2` | server giả | Chạy G0/G1/G2 đều đúng |
+| 7 | Health check | `test:health-resilience` | không cần gì | Đã thử phá: luôn báo READY |
+| 8 | Chặn request ở cổng vào | `test:ingress` | Redis | Đã thử phá: tắt kiểm tra secret |
+| 9 | Giới hạn tần suất và cache | `test:rate-limit-and-cache` | Redis | Đã thử phá: limiter không chặn |
+| 10 | Đơn bỏ dở | `test:abandoned-checkout` | server giả | Server giả trả 91 vs 99 |
+| 11 | Hết hạn giữ ghế | `test:expiration` | database | Chạy trên code cũ |
+| 12 | Tranh chấp ghế, gửi trùng | `test:data-integrity` | database | Phá cả 6 phép kiểm tra |
+| 13 | Hàng đợi outbox | `test:outbox` | database | Đã thử phá 3 cách |
 
-**Tổng: 13 test, cả 13 đã được chứng minh là có thể thất bại.**
-
-Sáu test tự in tổng số assertion khi chạy (**107**): retry 22, sepay 23, integrity 20,
-outbox 20, abandoned 11, expiration 11. Bảy test còn lại viết assertion trực tiếp không có tổng
-thống nhất, nên **không có con số tổng đáng tin cho cả bộ** — đừng trích một con số duy nhất.
-
-**4 test còn ở branch riêng, chờ merge** (`test:sepay-resilience`, `test:data-integrity`,
-`test:outbox`, `test:retry`).
+Sáu test tự in tổng số lần kiểm tra khi chạy: retry 22, sepay 23, integrity 20, outbox 20,
+abandoned 11, expiration 11 — cộng lại 107. Bảy test còn lại viết kiểm tra rải rác, không có tổng
+thống nhất, nên đừng trích một con số chung cho cả bộ.
 
 ---
 
-## 4. Nhóm A — Kiểm chứng tính đúng đắn nghiệp vụ
+## Test nghiệp vụ: tiền và ghế
 
-Nhóm này trả lời: *"tiền và ghế có bị sai không?"*. Đây là nhóm quan trọng nhất, vì sai ở đây
-là mất tiền của khách hoặc bán một ghế cho hai người.
+Đây là nhóm quan trọng nhất. Sai ở đây nghĩa là khách mất tiền, hoặc một ghế bán cho hai người.
 
-### 4.1 Thanh toán & đối soát
+### Thanh toán và đối soát
 
-#### `test:sepay-resilience` — SePay breaker, retry, chữ ký webhook
+#### SePay: `test:sepay-resilience`
 
-**Chứng minh:** breaker SePay thật sự mở khi provider sập; 401 không mở breaker; retry đúng
-budget; chữ ký HMAC webhook đúng/sai được phân biệt.
+Kiểm tra circuit breaker của SePay có thật sự mở khi provider sập không; lỗi 401 (sai cấu hình
+của mình) có bị hiểu nhầm là provider sập không; việc thử lại có đúng số lần không; chữ ký webhook
+có phân biệt được thật và giả không.
 
-**Nền:** mock HTTP server nội bộ. Không cần DB, không cần credentials thật.
+Dùng server giả, không cần credentials thật.
 
-**Vì sao test này tồn tại:** breaker SePay **chưa bao giờ hoạt động**. Nó đếm lỗi bằng `catch`,
-nhưng gateway **trả về** object lỗi thay vì `throw`, nên mỗi lỗi bị tính là *thành công*. Đo
-được: 16 lần provider trả 503 liên tiếp → `failedCalls=0`, state `CLOSED`.
+**Vì sao test này tồn tại:** circuit breaker của SePay trước đây chưa bao giờ hoạt động. Lý do:
+breaker đếm lỗi bằng cách bắt exception, nhưng gateway lại *trả về* object lỗi thay vì ném
+exception, nên mỗi lỗi bị tính là thành công.
 
-**Đỏ được:** chạy trên code cũ → **19/23**, đỏ đúng 4 assertion về breaker. Đây là bằng chứng
-test không phải để cho có.
+Đo cụ thể: cho provider trả lỗi 503 mười sáu lần liên tiếp, breaker vẫn báo `failedCalls=0` và
+giữ trạng thái `CLOSED` — tức là nó không hề bảo vệ gì cả. Đây là provider đang chạy thật trên
+production.
 
-Chi tiết đáng chú ý: biên giới "transient" hẹp có chủ ý. `SEPAY_ORDER_NOT_LISTED` và
-`SEPAY_ORDER_PENDING` **không** được tính là lỗi — nếu tính, breaker sẽ mở giữa lúc khách đang
-chuyển khoản, tệ hơn chính bug đang sửa.
+Chạy test với bản code cũ: báo lỗi 19/23, đúng 4 chỗ liên quan breaker.
+
+Một chi tiết đáng chú ý: không phải lỗi nào cũng tính là lỗi của provider. `SEPAY_ORDER_NOT_LISTED`
+(đơn không có trong trang đầu) và `SEPAY_ORDER_PENDING` (khách chưa chuyển khoản) là provider trả
+lời bình thường, không phải sự cố. Nếu tính chúng là lỗi, breaker sẽ mở đúng lúc khách đang chuyển
+khoản — hỏng còn nặng hơn bug ban đầu.
+
+#### Đơn bỏ dở: `test:abandoned-checkout`
+
+Ba kết cục có thể xảy ra khi khách mở trang thanh toán rồi bỏ đi, và test này đảm bảo chúng không
+bị nhập làm một:
+
+- Provider nói "không có giao dịch này" → sau hai lần xác nhận thì được nhả ghế
+- Provider báo lỗi hoặc không trả lời → **không** được nhả ghế
+- Thanh toán đã thành công → không được đụng vào
+
+**Vì sao quan trọng:** trước đây cả ba trường hợp đều bị hiểu là "không biết", nên đơn treo vĩnh
+viễn ở trạng thái chờ. Đã có 9 đơn bị kẹt thật như vậy.
+
+#### Ghế được giữ trong bao lâu: `test:expiration`
+
+Kiểm tra thời hạn bảo vệ của một lần thanh toán đang chờ. Hết hạn thì ghế được trả lại; thanh toán
+đã thành công thì luôn được bảo vệ; thanh toán không có thời hạn cũng không bị coi là hết hạn.
+
+Chạy trong transaction rồi rollback, nên không ghi gì vào database.
+
+**Vì sao đáng chú ý:** lần đầu mình sửa bug này, chính test này bắt được hai lỗi nữa trong bản sửa
+của mình. Thứ nhất, trong MySQL `NULL > NOW()` trả về `NULL` chứ không phải `FALSE`, nên thanh
+toán chưa có thời hạn bị hiểu nhầm là đã hết hạn. Thứ hai, thanh toán thành công không được tính
+là đang bảo vệ. Cả hai đều dẫn tới nhả ghế của người đã trả tiền.
+
+#### Ba test cũ hơn
+
+`test:vnpay`, `test:payment-resilience`, `test:all-circuit-breakers`, `test:google-circuit-breaker`
+có trước, xem bảng tổng hợp. Một điều cần biết: `test:payment-resilience` mặc định chạy ở profile
+G0, mà G0 tắt circuit breaker — xem [mục còn hở](#testpayment-resilience-mặc-định-không-kiểm-tra-breaker).
+
+### Giữ ghế, đặt vé, tranh chấp
+
+#### `test:data-integrity`
+
+Đây là test trả lời câu hỏi: hai người cùng bấm đặt một ghế thì chuyện gì xảy ra.
+
+Kiểm tra:
+
+- N người giữ cùng một ghế cùng lúc → đúng một người được, còn lại nhận lỗi xung đột
+- Ghế sau đó trỏ đúng về người thắng và đúng lượt giữ của họ
+- Gửi cùng một lượt giữ hai lần → chỉ ra một đơn
+- Người khác không dùng được lượt giữ của người ta
+- Gửi lại cùng một `Idempotency-Key` → cùng một lần thanh toán
+- Callback thanh toán về hai lần → không sinh hai vé
+- Quét toàn database, không có dòng nào mâu thuẫn
+
+Ghi vào `cinema_bench` rồi tự dọn.
+
+**Vì sao không viết thành unit test:** điều cần kiểm tra là `SELECT ... FOR UPDATE` — một cơ chế
+khoá của database. Nếu giả lập database thì cơ chế đó biến mất, và test sẽ xanh dù code hỏng. Chỉ
+có nhiều kết nối thật tranh nhau trên cùng một dòng mới kiểm tra được.
+
+Kết quả: 6 người, 3 vòng → 20/20. 12 người, 5 vòng → 20/20, tức 60 lần giữ ghế cho ra đúng 5
+người thắng và 55 lần nhận lỗi xung đột.
+
+Phần "đã kiểm chứng chưa": sáu phép quét database tự chứng minh bằng cách cố ý tạo dữ liệu sai
+trong transaction rồi rollback — in ra `6/6 phép quét bắt được`.
+
+Hai chỗ dễ bị lừa, đã xử lý:
+
+- Hai lần xác nhận thanh toán dùng **hai bộ sinh mã vé khác nhau**. Nếu dùng cùng bộ, vé trùng sẽ
+  bị ràng buộc `ticket_code @unique` chặn, và lỗi trông giống như "đã được bảo vệ" — trong khi
+  thực ra ràng buộc database che mất lỗi.
+- Phép quét "ghế phải có lượt giữ" ban đầu báo 36 dòng vi phạm và **không bao giờ báo lỗi lại
+  được** nữa, vì mình so với chính con số 36 đó. Đã thu hẹp phạm vi quét. 36 dòng kia là dữ liệu
+  mẫu, giống hệt ở production.
+
+### Hàng đợi gửi email (outbox)
+
+#### `test:outbox`
+
+Khi thanh toán xong, hệ thống không gửi email ngay mà đưa vào một hàng đợi. Nhiều worker cùng lấy
+việc từ hàng đợi này, nên phải đảm bảo hai worker không gửi trùng một email.
+
+Test kiểm tra tám tình huống:
+
+1. Hai worker lấy việc cùng lúc → mỗi người lấy một việc khác nhau
+2. Việc đang có worker làm → không ai lấy lại được
+3. Worker cũ bị treo, worker mới nhận việc → worker cũ **không** đánh dấu xong được nữa
+4. Việc hết hạn chờ → worker khác nhận lại được, với mã mới
+5. Gửi thất bại → hẹn giờ thử lại
+6. Thử lần cuối vẫn thất bại → đánh dấu chết, không thử nữa
+7. Worker chết giữa lúc làm việc cuối → lần lấy việc sau đánh dấu chết
+8. Email bị bỏ qua (đơn bị huỷ) → đánh dấu bỏ qua, không ghi giờ gửi
+
+Ghi vào `cinema_bench` rồi tự dọn.
+
+Phần "đã kiểm chứng chưa": phá cả hai lớp kiểm tra khoá → test báo lỗi với `4 lần lấy lại được`,
+tức cùng một việc bị bốn worker lấy. Phá chỉ một lớp thì test vẫn xanh — đúng, vì code có hai lớp
+bảo vệ và mỗi lớp một mình vẫn đủ.
+
+Đáng nói: lần đầu mình phá code mà test **vẫn xanh 20/20**. Hoá ra phần kiểm tra đó vô nghĩa, vì
+hàng đợi luôn còn việc khác để lấy. Phải rút hết việc khác trước thì mới kiểm tra được đúng điều
+cần kiểm tra.
 
 ---
 
-#### `test:abandoned-checkout` — ba kết cục của một giao dịch bỏ dở
+## Test hạ tầng: khi provider sập hoặc tải tăng
 
-**Chứng minh:** `91` → NOT_FOUND (được phép nhả ghế sau 2 lần xác nhận); `99`/5xx → UNKNOWN
-(không bao giờ nhả); SUCCESS/FINAL_FAILURE không bị đụng.
+Nhóm này trả lời: lúc có sự cố, hệ thống tự bảo vệ có đúng không.
 
-**Nền:** mock server QueryDR tự ký response.
+### Circuit breaker
 
-**Vì sao:** trước đây mọi kết cục đều thành UNKNOWN, nên booking treo PENDING vĩnh viễn — 9
-booking bị kẹt thật.
-
----
-
-#### `test:expiration` — cửa sổ bảo vệ có thời hạn
-
-**Chứng minh:** `protectUntil` hết hạn thì booking được giải phóng; payment `SUCCESS` **luôn**
-bảo vệ; `protectUntil` NULL **không** bị coi là hết hạn.
-
-**Nền:** DB thật, chạy trong transaction luôn rollback — không lưu gì.
-
-**Vì sao:** test này bắt được hai bug trong chính bản sửa đầu tiên của mình:
-`NULL > NOW()` trong MySQL trả `NULL` (không phải `FALSE`), và payment `SUCCESS` không được
-đối xử như đang bảo vệ. Cả hai đều làm nhả ghế của khách đã trả tiền.
-
----
-
-#### `test:vnpay`, `test:payment-resilience`, `test:all-circuit-breakers`, `test:google-circuit-breaker`
-
-Bốn test cũ hơn, xem bảng tổng hợp. Điểm cần biết: `test:payment-resilience` mặc định là
-**G0 — profile tắt breaker**, xem [cảnh báo 7.1](#71-testpayment-resilience-mặc-định-chạy-profile-tắt-breaker).
-
-### 4.2 Giữ ghế, đặt vé, tranh chấp
-
-#### `test:data-integrity` — tranh chấp ghế và gửi lặp
-
-**Chứng minh:**
-
-| Bất biến | Cách chứng minh |
-|---|---|
-| N người giữ cùng ghế → đúng 1 thắng | N lần `holdSeats` song song |
-| Ghế trỏ đúng reservation + đúng người giữ | đọc lại `showtime_seats` |
-| Gửi cùng lượt giữ 2 lần → 1 booking | `bookings.reservation_id` `@unique` |
-| Người khác không tiêu được lượt giữ | `createWithSeats` với `userId` khác |
-| Cùng `Idempotency-Key` → cùng payment | `checkout_keys @@unique` |
-| Callback 2 lần → không sinh vé trùng | `processCallback` song song |
-| Không có hàng mâu thuẫn | 6 phép quét SQL toàn database |
-
-**Nền:** DB thật `cinema_bench`, ghi rồi tự dọn.
-
-**Vì sao không phải unit test:** bảo đảm là `SELECT ... FOR UPDATE` — row lock của MySQL.
-Mock repository là bỏ đúng thứ cần kiểm chứng.
-
-**Kết quả:** `--concurrency 6 --rounds 3` → 20/20. `--concurrency 12 --rounds 5` → 20/20,
-60 lần giữ ghế cho đúng 5 thắng và 55 `ConflictError`.
-
-**Đỏ được:** 6 phép quét SQL tự chứng minh bằng cách cố ý tạo vi phạm trong transaction rồi
-rollback — in ra `6/6 phép quét bắt được`.
-
-**Hai bẫy đã xử lý:**
-- Hai lần confirm dùng **generator ticket code khác nhau có chủ ý**. Nếu dùng cùng generator,
-  vé trùng sẽ bị `ticket_code @unique` chặn và lỗi trông giống "đã bảo vệ".
-- Phép quét "ghế phải có reservation" ban đầu báo 36 và **không bao giờ đỏ lại được**
-  (`36 ≤ baseline 36`). Đã scope về ghế thuộc một đơn. 36 hàng đó là seed data, giống hệt ở
-  production.
-
-### 4.3 Hàng đợi outbox
-
-#### `test:outbox` — lease độc quyền, fencing, retry, dead-letter
-
-**Chứng minh:** 8 nhóm, 20 check — hai worker không lấy cùng job; lease sống không bị claim
-lại; **token cũ không complete/fail được** job người khác đang giữ; lease hết hạn thì claim lại
-được với token mới; `fail()` hẹn backoff; lượt cuối → DEAD; worker chết ở lượt cuối bị quét
-sang DEAD; `complete(skipped)` → SKIPPED.
-
-**Nền:** DB thật `cinema_bench`, ghi rồi tự dọn.
-
-**Đỏ được:** sabotage cả hai lớp kiểm tra lease → đỏ với `4 lần lấy lại được` (cùng một row bị
-claim 4 lần). Sabotage chỉ một lớp vẫn xanh — đúng, vì `claim()` có defense-in-depth thật.
-
-**Một phát hiện về chính test:** lần đầu phá `findMany` mà test **vẫn xanh 20/20** — test 2 là
-**vacuous**, vì `claim()` luôn tìm được row PENDING khác để trả về. Phải rút cạn hàng đợi trước
-để row đang giữ lease thành ứng viên duy nhất thì test mới chứng minh được gì.
-
----
-
-## 5. Nhóm B — Kiểm chứng pattern hạ tầng
-
-Nhóm này trả lời: *"khi provider sập hoặc tải tăng, hệ thống có tự bảo vệ đúng cách không?"*.
-
-### 5.1 Circuit Breaker
+Năm gateway, mỗi cái có breaker riêng:
 
 | Gateway | Test | Breaker mở khi |
 |---|---|---|
-| Brevo email | `test-all-circuit-breakers` | 5xx/timeout |
-| Google OAuth | `test-google-circuit-breaker` | 5xx |
-| TMDB | `test-all-circuit-breakers` | 5xx, có fallback 8 phim |
-| VNPAY | `test-payment-resilience` G2 | 3 lỗi → OPEN, recovery → CLOSED |
-| **SePay** | `test-sepay-resilience` | 3 lỗi → OPEN, **đã từng không bao giờ mở** |
+| Gửi email (Brevo) | `test-all-circuit-breakers` | Provider trả lỗi 5xx hoặc timeout |
+| Đăng nhập Google | `test-google-circuit-breaker` | Provider trả lỗi 5xx |
+| Phim (TMDB) | `test-all-circuit-breakers` | Provider trả lỗi 5xx, có dữ liệu dự phòng |
+| VNPAY | `test-payment-resilience` G2 | 3 lỗi → mở, sau đó tự đóng lại khi provider khoẻ |
+| **SePay** | `test-sepay-resilience` | 3 lỗi → mở. **Trước đây không bao giờ mở** |
 
-**Bài học chung, áp dụng cho breaker bất kỳ:** `CircuitBreaker` đếm lỗi bằng `catch`. Một method
-**trả về** object lỗi sẽ được tính là thành công. Trước khi tin một breaker, hỏi: method được
-bọc `throw` hay `return` khi lỗi?
+Bài học chung khi đọc breaker: breaker đếm lỗi bằng cách bắt exception. Nếu hàm được bảo vệ *trả
+về* object lỗi thay vì ném exception, breaker sẽ hiểu là thành công. Trước khi tin một breaker,
+hãy xem hàm đó ném lỗi hay trả về lỗi.
 
-### 5.2 Retry + backoff + jitter
+### Thử lại (retry)
 
-#### `test:retry` — `executeWithRetry`
+#### `test:retry`
 
-**Chứng minh:** 9 nhóm, 22 check.
+Hàm `executeWithRetry` thử lại một thao tác thất bại, với thời gian chờ tăng dần. Đây là unit
+test thuần — không cần database, không cần server, và kiểm tra chính xác được vì có thể truyền
+vào một hàm "ngủ giả" để ghi lại thời gian chờ thay vì chờ thật.
 
-| Nhóm | Bất biến |
+Chín nhóm kiểm tra:
+
+| Nhóm | Điều được đảm bảo |
 |---|---|
-| 1 | delay = `base × 2^(n-1)`, chặn ở `maxDelayMs` |
-| 2 | Full jitter phủ 0..cap, gồm cả hai biên |
-| 3 | Không backoff sau lần cuối; `sleep` gọi đúng `attempts-1` lần |
-| 4 | `shouldRetry=false` dừng ngay, không sleep |
-| 5 | `maxAttempts` kẹp ≥1, floor, và **luôn gọi operation** |
-| 6 | Deadline dừng vòng lặp; delay vượt deadline thì không sleep |
-| 7 | `remainingMs` giảm dần, không bao giờ < 1 |
-| 8 | Exception từ operation **được ném ra**, không bị nuốt |
-| 9 | Policy được hỏi sau mỗi lần thử; kết quả cuối trả về nguyên vẹn |
+| 1 | Thời gian chờ tăng gấp đôi mỗi lần, nhưng không vượt mức trần |
+| 2 | Thời gian chờ ngẫu nhiên nằm trong khoảng 0 đến mức trần |
+| 3 | Không chờ sau lần thử cuối; số lần chờ = số lần thử trừ 1 |
+| 4 | Khi không cần thử lại thì dừng ngay, không chờ |
+| 5 | Số lần thử luôn ít nhất là 1, kể cả khi truyền vào số vô lý |
+| 6 | Hết thời gian tổng thì dừng, và không chờ nếu chờ sẽ vượt hạn |
+| 7 | Thời gian còn lại giảm dần và không bao giờ nhỏ hơn 1 |
+| 8 | Exception từ thao tác được ném ra ngoài, không bị nuốt |
+| 9 | Chỉ thử lại khi được phép, và trả về kết quả của lần cuối |
 
-**Nền:** thuần unit. `random` và `sleep` được inject nên toàn bộ schedule assert được mà không
-phải chờ thật.
+Nhóm 7 quan trọng hơn vẻ ngoài: code gọi hàm này dùng `Math.min(timeoutMs, remainingMs)` để đặt
+thời gian chờ request. Nếu `remainingMs` bằng 0 hoặc không phải số, request sẽ bị huỷ ngay lập tức.
 
-**Vì sao test này quan trọng:** nhóm 7 — caller làm `Math.min(timeoutMs, remainingMs)` rồi đưa
-vào request timeout. `remainingMs` = 0 hoặc NaN sẽ tạo request bị abort ngay lập tức.
+**Một lỗi thật tìm ra khi viết test:** truyền `maxAttempts` không phải số (ví dụ `NaN`) thì hàm
+**không chạy thao tác lần nào** và trả về `undefined`, dù khai báo kiểu là `Promise<TResult>`.
+Không chạm tới được từ production vì cả VNPAY và SePay đều làm sạch cấu hình trước, nhưng đó là bẫy
+cho người viết sau. Đã sửa.
 
-**Bug thật tìm được:** `maxAttempts = NaN` → `Math.max(1, NaN)` = `NaN` → `attempt <= NaN` luôn
-sai → **operation không chạy lần nào** và hàm trả `undefined`, dù kiểu khai báo
-`Promise<TResult>`. Cả VNPay và SePay đều sanitise config qua `positiveNumber` nên đường này
-**không chạm tới được từ production** — nhưng đó là bẫy cho caller tương lai, và chính test này
-phát hiện ra. Đã sửa 1 dòng.
+Phần "đã kiểm chứng chưa": phá ba cơ chế riêng biệt, cả ba đều bị bắt:
+- Bỏ mức trần → thời gian chờ thành 100, 200, 400, 800, 1600 thay vì dừng ở 1000
+- Bỏ điều kiện dừng ở lần cuối → chờ 4 lần thay vì 3
+- Bỏ phần ngẫu nhiên → vẫn chờ dù được yêu cầu không chờ
 
-**Đỏ được:** sabotage 3 cơ chế riêng biệt, cả 3 đều bị bắt:
-- Bỏ cap `maxDelayMs` → `[100,200,400,800,1600]` thay vì chặn ở 1000.
-- Bỏ early-return ở lần cuối → sleep gọi 4 lần thay vì 3.
-- Bỏ jitter (delay cố định) → `random=0` vẫn sleep.
+### Giới hạn tần suất
 
-### 5.3 Rate limiting & throttling
+#### `test:ingress`
 
-#### `test:ingress` — gatekeeper, throttling, VIP bypass
+Kiểm tra lớp chặn ở cổng vào: header giả bị loại bỏ, thiếu secret thì bị từ chối, và khi quá tải
+thì trả về 503 kèm hướng dẫn chờ.
 
-**Chứng minh:** header giả bị strip; thiếu secret → 403; throttling nhả 4×200 rồi 3×503 kèm
-`Retry-After`; **VNPAY IPN không bao giờ bị throttle**.
+Điều đáng chú ý nhất: thông báo thanh toán từ VNPAY **không bao giờ bị chặn**, kể cả khi đang quá
+tải. Vì provider gửi lại rất nhanh, nhanh hơn giới hạn của mình. Bị chặn ở đây nghĩa là tiền đã
+chuyển mà hệ thống không ghi nhận.
 
-**Nền:** Express app thật + Redis thật.
+#### `test:rate-limit-and-cache`
 
-**Vì sao IPN bypass quan trọng:** provider retry nhanh hơn rate limit reset. Một 429 ở đây nghĩa
-là tiền đã chuyển mà hệ thống không bao giờ ghi nhận.
+Kiểm tra bộ đếm request: đăng nhập sai 5 lần thì lần thứ 6 bị chặn.
 
-#### `test:rate-limit-and-cache` — limiter đúng ngưỡng
+**Test này từng là test giả, và đó là lỗi nặng nhất tìm được trong bộ test.** Hai chỗ cộng lại:
 
-**Chứng minh:** login trả 401 đúng 5 lần rồi 429 ở request thứ 6.
+1. Limiter không chặn thì chỉ in cảnh báo rồi đi tiếp.
+2. Cuối hàm có `process.exit(0)` trong khối `finally`. Khối `finally` chạy *trước* khi lỗi thoát
+   ra, nên nó kết thúc chương trình với mã thành công kể cả khi kiểm tra bên trong vừa báo lỗi.
 
-**Nền:** Express app thật + Redis thật.
+Đo được: phá limiter thành `limit: 100000` (giới hạn hỏng hoàn toàn) → test vẫn báo thành công.
+Thêm kiểm tra vào cũng không cứu được, phải bỏ `process.exit(0)` mới báo lỗi. Sau khi sửa, cùng
+phép phá đó cho ra lỗi rõ ràng.
 
-### 5.4 Cache-aside
+### Cache
 
-Nằm trong `test:rate-limit-and-cache`. **Test này từng là test giả** — không thể đỏ vì
-`process.exit(0)` trong `finally` nuốt mọi lỗi. Đã sửa; xem
-[mục 7.3](#73-testrate-limit-and-cache-từng-là-test-giả--đã-sửa).
+Nằm trong `test:rate-limit-and-cache`. Kiểm tra rằng key `movies:all` được ghi vào Redis và hai lần
+gọi liên tiếp trả về dữ liệu giống nhau.
 
-Nó assert cơ chế (key được ghi, hai response giống nhau), **không** assert "hit nhanh hơn miss" —
-chênh lệch trên máy local chỉ ~3%, là nhiễu. Độ trễ đường cache do benchmark tải đo.
+Cố tình **không** kiểm tra "lần hai nhanh hơn lần một". Trên máy local, đo được 113.9 ms cho lần
+đầu và 110.1 ms cho lần sau — chênh 3%, là nhiễu chứ không phải tín hiệu. Kiểm tra điều đó sẽ
+lúc đúng lúc sai. Độ trễ của cache do benchmark đo, đúng chỗ của nó.
 
-### 5.5 Health & readiness
+### Health check
 
-#### `test:health-resilience` — readiness, HALF_OPEN limiting, abort
+#### `test:health-resilience`
 
-**Chứng minh:** probe `required` quyết định READY/NOT_READY; `enabled: false` → DISABLED; breaker
-giới hạn số probe khi HALF_OPEN; request ngoài bị abort đúng lúc.
-
-**Nền:** unit + mock gateway.
+Kiểm tra: component bắt buộc hỏng thì hệ thống báo chưa sẵn sàng; component tắt thì báo tắt; khi
+breaker đang nửa mở thì số lần thử bị giới hạn; request ra ngoài bị huỷ đúng lúc.
 
 ---
 
-## 6. Nhóm C — Benchmark hiệu năng
+## Benchmark hiệu năng
 
-Không phải test đúng/sai. Xem [README.md](README.md).
+Không phải test đúng sai. Xem [README.md](README.md).
 
 | Tài liệu | Nội dung |
 |---|---|
-| [README.md](README.md) | Benchmark tải, CPU/RAM; kết quả Kaggle 2026-12-07 |
-| [results/2026-12-07-kaggle-redis/](results/2026-12-07-kaggle-redis/) | Lần chạy hợp lệ — dùng số này |
-| [results/2026-12-07-kaggle/](results/2026-12-07-kaggle/) | Lần chạy **KHÔNG dùng được**, giữ làm bằng chứng |
+| [README.md](README.md) | Đo tải, CPU, RAM; kết quả Kaggle ngày 2026-12-07 |
+| [results/2026-12-07-kaggle-redis/](results/2026-12-07-kaggle-redis/) | Lần chạy hợp lệ — dùng số ở đây |
+| [results/2026-12-07-kaggle/](results/2026-12-07-kaggle/) | Lần chạy hỏng, giữ lại để đối chiếu |
 
 ---
 
-## 7. Lỗ hổng đã biết — đọc trước khi tin vào "tất cả đã pass"
+## Những chỗ còn hở
 
-Phần này tồn tại vì một suite xanh thường được đọc là "mọi thứ ổn". Nó không có nghĩa đó.
+Phần này có vì "tất cả test đều xanh" thường bị hiểu là "mọi thứ ổn". Không phải vậy.
 
-### 7.1 `test:payment-resilience` mặc định chạy profile **tắt breaker**
+### `test:payment-resilience` mặc định không kiểm tra breaker
 
 ```ts
 process.env.VNPAY_BREAKER_ENABLED = PROFILE === "G2" ? "true" : "false";
 ```
 
-`npm run test:payment-resilience` không set env → chạy **G0** → breaker tắt. Output sẽ in
-`breaker: CLOSED, failedCalls: 0` **kể cả sau `sustained-503`**, đọc như breaker hỏng.
+Chạy `npm run test:payment-resilience` mà không đặt gì thêm thì nó chạy profile G0, tức **tắt
+breaker**. Kết quả in ra `breaker: CLOSED, failedCalls: 0` kể cả khi provider vừa trả lỗi liên
+tiếp, đọc qua tưởng breaker hỏng.
 
-Breaker chỉ thực sự được test khi tự tay đặt `PAYMENT_RESILIENCE_PROFILE=G2`, và **không có npm
-script nào làm việc đó**. Đã chạy G2 và nó đúng (3 lỗi → OPEN, 2 bị chặn, recovery → CLOSED).
+Breaker chỉ thật sự được kiểm tra khi tự đặt `PAYMENT_RESILIENCE_PROFILE=G2`, và hiện không có
+lệnh npm nào làm việc đó. Mình đã chạy G2 và nó đúng, nhưng cái tên `test:payment-resilience` gây
+hiểu nhầm.
 
-**Chưa sửa.** Đề xuất: thêm script `test:payment-resilience:breaker` hoặc đổi mặc định.
+Chưa sửa. Nên thêm một lệnh riêng cho G2, hoặc đổi mặc định.
 
-### 7.2 Không có test cho worker `runOnce()` end-to-end
+### Chưa test phần worker ghép email
 
-`test:outbox` kiểm chứng repository (lease, fencing, retry). Nó **không** chạy
-`OutboxWorker.runOnce()` — tức phần ghép email + booking + `complete`/`fail`. Nếu phần ghép đó
-sai (ví dụ gửi email cho booking đã huỷ), test hiện tại không bắt được.
+`test:outbox` kiểm tra hàng đợi ở tầng dữ liệu (khoá, thử lại, đánh dấu chết). Nó **không** chạy
+phần `OutboxWorker.runOnce()` — tức phần ghép email với đơn hàng rồi gọi gửi.
 
-Rủi ro trung bình: logic ở `runOnce` ngắn và có guard `status !== "CONFIRMED"`, nhưng chưa có
-gì chạy lại nó.
+Nếu phần đó sai, ví dụ gửi email cho đơn đã huỷ, test hiện tại không bắt được. Rủi ro ở mức trung
+bình vì đoạn code đó ngắn và có kiểm tra trạng thái đơn, nhưng chưa có gì chạy lại nó.
 
-### 7.3 `test:rate-limit-and-cache` từng là test giả — đã sửa
+### Không test việc đổi provider giữa lúc thanh toán
 
-**Đây là lỗi nặng nhất tìm được trong bộ test, và nó nằm ở chính test chứ không ở code.**
+Đã test được việc gửi trùng và việc từng breaker hoạt động. Chưa test tình huống khách chọn VNPAY,
+quay lại, rồi chọn SePay. Code đã xử lý (đóng lần thanh toán cũ của provider kia trước), nhưng
+đường đó mới chỉ được kiểm tra bằng tay.
 
-Hai khiếm khuyết cộng lại khiến test này **không thể đỏ**:
+### `test-email-verification` ghi vào production
 
-1. Rate limiter không bao giờ trả 429 → chỉ `console.warn`, rồi đi tiếp.
-2. `finally { … process.exit(0) }` — `finally` chạy **trước** khi exception thoát ra, nên
-   `process.exit(0)` kết thúc process với mã **thành công** kể cả khi assert bên trong `try`
-   vừa ném lỗi.
+File `scripts/test-email-verification.ts`:
 
-Đo được: sabotage auth limiter thành `limit: 100000` (rate limiting hỏng hoàn toàn) → test in
-`⚠️ Rate Limiter chưa chặn ở request #6.` và **exit 0**. Thêm assert vào cũng **không cứu được**,
-vì `process.exit(0)` trong `finally` vẫn nuốt lỗi — phải sửa cả hai chỗ mới đỏ được.
+- Không có lệnh npm nào (cố ý)
+- Tạo user thật trong database production `cinema_booking`
+- Gửi email thật qua Brevo
 
-Đã sửa:
-- Bỏ `process.exit(0)` khỏi `finally` (cleanup không được quyết định kết luận).
-- Rate limiter không trả 429 → **throw**.
-- Cache: assert key được ghi **và** hai response giống nhau.
+Đừng đưa nó vào bất kỳ lệnh chạy gộp nào. Nếu cần test luồng xác thực email, phải trỏ
+`DATABASE_URL` vào database bench và thay phần gửi email bằng bản giả trước.
 
-Về phần cache: **không** assert "hit nhanh hơn miss". Đo được 113.9 ms miss vs 110.1 ms hit
-(~3%) — chênh lệch đó là nhiễu, assert nó sẽ flaky chứ không có nghĩa. Cái kiểm chứng được là cơ
-chế: key được ghi, và cache không phục vụ dữ liệu khác. Độ trễ của đường cache do benchmark tải
-đo ([README.md](README.md)), đúng chỗ của nó.
-
-Sau khi sửa: sabotage limiter → **exit 1** với thông điệp rõ ràng.
-
-### 7.4 `test-email-verification` ghi vào production
-
-`scripts/test-email-verification.ts`:
-- **Không có npm entry** (chủ ý)
-- Ghi user thật vào DB **production** (`cinema_booking`)
-- **Gửi email thật** qua Brevo
-
-**Đừng đưa nó vào bất kỳ lệnh chạy gộp nào.** Nếu cần test luồng xác thực email, phải trỏ
-`DATABASE_URL` vào bench và stub `EmailService` trước.
-
-### 7.5 Không có test cho race trên `PaymentService` hai provider
-
-Đã có test cho idempotency ở tầng repository (`test:data-integrity`), và cho breaker từng
-provider. Nhưng chưa có test cho tình huống khách **đổi provider giữa lúc checkout** — chọn
-VNPAY, quay lại, chọn SePay. Code đã xử lý (đóng payment PENDING của provider kia), nhưng đường
-đó chỉ được kiểm chứng thủ công.
-
-### 7.6 Bốn pattern hạ tầng vẫn chưa có test
+### Bốn pattern hạ tầng chưa có test
 
 | Pattern | Nơi cài | Ghi chú |
 |---|---|---|
-| Template Method | `polling-worker.ts` | base class cho 4 worker, 0 test |
-| Graceful shutdown | `server.ts` SIGTERM/SIGINT | 0 test, có timeout 10s |
-| Validation middleware | `validate.middleware.ts` | chỉ test gián tiếp |
-| Error hierarchy | `shared/errors/app.error.ts` | 9 class, test gián tiếp qua mã lỗi |
+| Template Method | `polling-worker.ts` | Lớp cha của 4 worker, chưa test |
+| Tắt server êm | `server.ts` SIGTERM/SIGINT | Chưa test, có hạn chờ 10 giây |
+| Kiểm tra dữ liệu đầu vào | `validate.middleware.ts` | Chỉ test gián tiếp |
+| Phân loại lỗi | `shared/errors/app.error.ts` | 9 loại, test gián tiếp qua mã lỗi |
 
 ---
 
-## 8. Nguyên tắc viết test trong dự án này
+## Kinh nghiệm viết test của dự án này
 
-Rút ra từ các lỗi thật đã mắc trong quá trình làm.
+Rút ra từ lỗi thật đã mắc, không phải lý thuyết.
 
-### 8.1 Một test chỉ có giá trị nếu nó có thể đỏ
+### Test không báo lỗi được thì không bảo vệ được gì
 
-Suite xanh không chứng minh gì. Trước khi tin một test, hoặc sabotage code để xem nó đỏ, hoặc
-chạy nó trên bản code trước khi sửa.
+Đã có **ba** trường hợp test của chính mình không thể báo lỗi:
 
-Đã có **ba** trường hợp test của chính mình không thể đỏ:
-- Phép quét SQL "ghế phải có reservation" báo 36 và không bao giờ đỏ lại được vì bị chặn bởi
-  baseline (`36 ≤ 36`).
-- Test 2 của outbox vẫn xanh 20/20 khi phá `findMany`, vì `claim()` luôn tìm được row khác.
-- `test:rate-limit-and-cache` in cảnh báo rồi `exit 0`, và `process.exit(0)` trong `finally`
-  nuốt mọi assert — xem [7.3](#73-testrate-limit-and-cache-từng-là-test-giả--đã-sửa).
+- Phép quét "ghế phải có lượt giữ" báo 36 dòng và không bao giờ báo lỗi lại được, vì mình so với
+  chính con số 36 đó (`36 ≤ 36` luôn đúng).
+- Test outbox vẫn xanh dù phá code, vì hàng đợi luôn còn việc khác để lấy.
+- `test:rate-limit-and-cache` nuốt mọi lỗi bằng `process.exit(0)` trong `finally`.
 
-Cách phòng: với mỗi bất biến, **cố ý tạo vi phạm** và assert rằng check báo lỗi. Cụ thể là
-sabotage code nguồn, chạy test, xác nhận **exit code ≠ 0**, rồi khôi phục.
+Cách phòng: cố ý tạo vi phạm, chạy test, xem mã thoát. Cụ thể là phá code nguồn, chạy, kiểm tra
+mã thoát khác 0, rồi khôi phục.
 
-> **Kiểm tra exit code, không đọc log.** `npx tsx … | tail` và `npx tsx … 2>&1 | grep` đều trả
-> mã thoát của **pipe**, không phải của test — một test đỏ vẫn hiện `EXIT=0` nếu bạn đọc sai
-> cách. Dùng `> /tmp/out 2>&1; echo $?` hoặc `if ! npx tsx …; then …`.
+> **Kiểm tra mã thoát, đừng đọc log.** Lệnh `npx tsx test.ts | tail` trả về mã thoát của `tail`,
+> không phải của test. Test hỏng vẫn hiện `EXIT=0` nếu đọc sai cách. Dùng
+> `npx tsx test.ts > /tmp/out 2>&1; echo $?`.
 
-> **`process.exit(0)` trong `finally` là bẫy.** `finally` chạy trước khi exception thoát ra, nên
-> nó biến mọi thất bại thành thành công. Cleanup không được quyết định kết luận.
+> **`process.exit(0)` trong `finally` là bẫy.** Nó chạy trước khi lỗi thoát ra, nên biến mọi thất
+> bại thành thành công. Phần dọn dẹp không được quyết định kết luận.
 
-### 8.2 Fixture phải nói cùng "phương ngữ" với production
+### Dữ liệu test phải viết cùng cách với production
 
-Trên cluster này, `NOW()` trả giờ local (+07) còn Prisma ghi UTC:
+Trên cluster này, `NOW()` trả giờ địa phương (+07) còn Prisma ghi giờ UTC:
 
-| Ghi bằng | Đọc bằng | Kết quả cho `13:00Z` |
+| Ghi bằng | Đọc bằng | Kết quả với mốc 13:00Z |
 |---|---|---|
-| raw mariadb | raw mariadb | 13:00 ✓ |
-| raw mariadb | Prisma | **20:00** (+7) |
+| driver thô | driver thô | 13:00 ✓ |
+| driver thô | Prisma | **20:00** (lệch 7 giờ) |
 | Prisma | Prisma | 13:00 ✓ |
 
-Prisma→Prisma nhất quán, và production chỉ làm vậy — nên đây không phải bug sản phẩm. Nhưng
-fixture tạo bằng raw driver sẽ khiến row "không bao giờ due". **Fixture cho field thời gian
-phải tạo qua Prisma.**
+Prisma ghi rồi đọc thì nhất quán, và production chỉ làm vậy — nên đây không phải lỗi sản phẩm.
+Nhưng dữ liệu test tạo bằng driver thô sẽ bị hiểu là ở tương lai và không bao giờ được xử lý. Quy
+tắc: **tạo dữ liệu test bằng Prisma**.
 
-Và so sánh timestamp phải trong **cùng một đồng hồ**: `TIMESTAMPDIFF(SECOND, NOW(), ?)` trên
-cùng connection, không phải `row.date.getTime() - Date.now()`.
+Và so sánh thời gian phải trong cùng một đồng hồ. Dùng `TIMESTAMPDIFF(SECOND, NOW(), ?)` trên
+cùng một kết nối, đừng trừ bằng `Date.now()` — chính mình đã bị lỗi này cho ra `-25184s`.
 
-### 8.3 Static import của `src/` đánh bại việc đổi `DATABASE_URL`
+### Import tĩnh làm hỏng việc đổi database
 
-ES static import bị **hoist** lên trên mọi câu lệnh. Nếu file làm:
+Import tĩnh trong JavaScript bị đưa lên đầu file. Nếu file làm vậy:
 
 ```ts
-import { X } from "../src/data-access/repositories/..."   // ← Prisma dựng ở đây
-process.env.DATABASE_URL = benchUrl;                       // ← quá muộn
+import { X } from "../src/..."   // Prisma khởi tạo ở đây
+process.env.DATABASE_URL = benchUrl;   // quá muộn
 ```
 
-thì Prisma đã kết nối bằng giá trị `.env` gốc — **production**.
+thì Prisma đã kết nối bằng giá trị trong `.env` — **production**.
 
-Điều này **đã xảy ra thật**: một bản `test-outbox.ts` ghi 16 row vào `cinema_booking`.
+Chuyện này đã xảy ra thật: một bản test outbox ghi 16 dòng vào `cinema_booking`.
 
-Quy tắc:
-- Mọi import từ `src/` trong script đổi `DATABASE_URL` phải là `await import()` **sau** phép gán.
-- Guard phải kiểm tra **kết nối sống**, không phải chuỗi cấu hình:
-  `SELECT DATABASE() AS d` rồi so sánh. Check chuỗi đã pass suốt thời gian ghi nhầm, vì chuỗi
-  đã được đổi.
+Quy tắc: trong script có đổi `DATABASE_URL`, mọi thứ từ `src/` phải import bằng `await import()`
+sau khi đã gán. Và phải kiểm tra **kết nối thật**, không phải biến môi trường:
+`SELECT DATABASE() AS d` rồi so sánh. Kiểm tra biến môi trường đã đúng suốt thời gian ghi nhầm,
+vì biến đã được đổi.
 
-### 8.4 Unique constraint có thể che lỗi thay vì phơi ra
+### Ràng buộc unique có thể che lỗi
 
-Test gửi lặp thanh toán hai lần: nếu cả hai lần dùng **cùng** generator ticket code, vé trùng sẽ
-bị `ticket_code @unique` chặn và lỗi trông giống "đã bảo vệ". Dùng generator **khác nhau** thì
-nếu guard hỏng, hai vé cho cùng ghế sẽ **hiện ra**.
+Test gửi thanh toán hai lần: nếu cả hai lần dùng **cùng** bộ sinh mã vé, vé trùng sẽ bị ràng buộc
+`ticket_code @unique` chặn và lỗi trông giống "đã được bảo vệ". Dùng **khác nhau** thì nếu có lỗi,
+hai vé cho cùng một ghế sẽ hiện ra.
 
-### 8.5 Kiểm chứng cái mình định kiểm chứng
+### Phải kiểm chứng đúng thứ mình định kiểm chứng
 
-Đã có lần báo cáo "webhook đã được xác thực" trong khi thực ra chỉ tự ký request của mình bằng
-một secret tự đặt — test cái verifier của mình, không phải delivery của provider.
+Có lần mình báo "webhook đã được xác thực" trong khi thực ra chỉ tự ký request của mình bằng một
+secret tự đặt — kiểm tra bộ xác thực của mình, không phải việc provider gửi thật.
 
-Và đã có lần relay `+206%` cùng giải thích "nhờ Redis" mà chưa kiểm chứng. Quy tắc: đếm commit
-chạm đường đọc **và** kiểm tra số học `RPS ≈ concurrency / p50` trước khi kết luận.
+Và có lần relay `+206%` kèm giải thích "nhờ Redis" mà chưa kiểm chứng. Quy tắc: đếm commit chạm
+đường đọc, và kiểm tra số học `RPS ≈ concurrency / p50` trước khi kết luận.
 
 ---
 
-## 9. Lịch sử: test nào được thêm vì bug nào
+## Test nào ra đời vì bug nào
 
-| Test | Bug / lý do | Kết quả |
-|---|---|---|
-| `test:expiration` | Booking treo PENDING vĩnh viễn, 9 booking kẹt; `querydr` không trả lời nên guard `payments: none PENDING` không bao giờ hết | `b47c067` |
-| `test:abandoned-checkout` | `91` (không có giao dịch) bị coi là UNKNOWN như `99` (lỗi gateway) | `b47c067` |
-| `test:sepay-resilience` | Breaker SePay **chưa bao giờ mở**: trả object lỗi thay vì throw | `4ed9424` |
-| `test:data-integrity` | `test:concurrency` trỏ tới file **chưa từng tồn tại** — không có test đồng thời nào | `00be335` |
-| `test:outbox` | Outbox có lease/fencing phức tạp nhất codebase, **0 test** | `a7ff6f1` |
-| `test:retry` | Retry chỉ test gián tiếp qua VNPAY; và `maxAttempts=NaN` làm operation không chạy | branch `test/hezu/retry-backoff-deadline` |
+| Test | Bug / lý do |
+|---|---|
+| `test:expiration` | Đơn treo chờ vĩnh viễn, 9 đơn kẹt thật. Nguyên nhân: điều kiện bảo vệ không bao giờ hết hạn |
+| `test:abandoned-checkout` | "Không có giao dịch" bị hiểu giống "provider lỗi", nên ghế của đơn bỏ dở không bao giờ được nhả |
+| `test:sepay-resilience` | Circuit breaker SePay chưa bao giờ mở, vì gateway trả về lỗi thay vì ném exception |
+| `test:data-integrity` | `test:concurrency` trỏ tới file chưa từng tồn tại — không có test đồng thời nào cả |
+| `test:outbox` | Hàng đợi có cơ chế khoá phức tạp nhất dự án, và không có test nào |
+| `test:retry` | Retry chỉ được test gián tiếp qua VNPAY; và hàm trả `undefined` khi tham số không phải số |
 
-Bốn test đầu tiên nằm ở `develop`. Ba test sau ở branch riêng, **chờ merge**:
-
-| Branch | Nội dung | PR |
-|---|---|---|
-| `fix/hezu/sepay-breaker-never-opens` | Sửa breaker + test | `4ed9424` |
-| `feat/hezu/data-integrity-test` | Test toàn vẹn dữ liệu | `00be335` |
-| `test/hezu/outbox-lease-fencing` | Test outbox | `a7ff6f1` |
-| `test/hezu/retry-backoff-deadline` | Test retry + sửa NaN | (branch hiện tại) |
-
-> **Lưu ý về thứ tự merge:** `test:retry` sửa `retry.ts`, và cả VNPAY lẫn SePay đều dùng module
-> đó. Đã kiểm chứng chéo: merge thay đổi retry vào branch SePay, chạy `test:sepay-resilience`
-> → 23/23 và `test:retry` → 22/22 cùng lúc. Không xung đột.
+Cả sáu đã nằm trong `develop`.
