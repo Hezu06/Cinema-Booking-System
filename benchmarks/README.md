@@ -433,6 +433,84 @@ tiếp.
 
 ---
 
+## Toàn vẹn dữ liệu — tranh chấp ghế và gửi lặp (2026-12-07)
+
+Benchmark tải ở trên đo **tốc độ**. Mục này đo một thứ khác hẳn: **tính đúng đắn dưới đồng thời
+(concurrency)** — hai người giữ cùng một ghế, một người bấm đặt hai lần, cổng thanh toán gửi
+callback hai lần.
+
+```bash
+npm run test:integrity                                    # 6 user × 3 vòng
+npm run test:integrity -- --concurrency 12 --rounds 5     # nặng hơn
+```
+
+| Lần chạy | Kết quả | Chi tiết |
+|---|---|---|
+| `--concurrency 6 --rounds 3` | **20/20** | 3 vòng: 1 thắng + 5 `ConflictError` mỗi vòng |
+| `--concurrency 12 --rounds 5` | **20/20** | 60 lần giữ ghế → đúng **5** thắng, **55** `ConflictError` |
+
+### Vì sao đây không phải unit test nghiệp vụ
+
+Bảo đảm nằm ở database, không ở TypeScript:
+
+```ts
+// src/data-access/repositories/booking-transaction.ts
+SELECT id FROM showtimes WHERE id = ? FOR UPDATE
+```
+
+`FOR UPDATE` là row lock của MySQL/TiDB. Mock repository là bỏ đi đúng thứ đang cần kiểm chứng,
+nên test có mock sẽ **luôn xanh** dù code thật hỏng. Ba bất biến dưới đây chỉ chứng minh được
+bằng nhiều connection thật cùng đua trên một row thật.
+
+Script gọi thẳng `PrismaBookingRepository` / `PrismaPaymentRepository` chứ không qua HTTP. Qua
+HTTP sẽ chủ yếu đo **rate limiter**: `/auth/register` và `/auth/login` cho 5 request/phút, và
+login từ chối tài khoản chưa xác thực, nên một cuộc đua 6–12 người không thể bắt đầu nếu không
+tự tạo trạng thái xác thực. Express không thêm gì vào phép chứng minh này.
+
+### Chứng minh cái gì
+
+| Bất biến | Cách chứng minh |
+|---|---|
+| N người giữ cùng một ghế → đúng 1 thắng | N lần `holdSeats` song song trên cùng `showtimeSeatId` |
+| Ghế trỏ đúng reservation + đúng người giữ | đọc lại `showtime_seats` sau mỗi vòng |
+| Gửi cùng một lượt giữ 2 lần → 1 đơn | `bookings.reservation_id` `@unique` |
+| Người khác không tiêu được lượt giữ của nạn nhân | `createWithSeats` với `userId` khác |
+| Cùng `Idempotency-Key` → cùng một payment | `checkout_keys @@unique([bookingId, key])` |
+| Hai key khác nhau → vẫn 1 lần thanh toán sống | đếm `payments` PENDING |
+| Callback thanh toán 2 lần → không sinh vé trùng | `processCallback` song song, đếm `tickets` vs `booking_seats` |
+| Không có hàng mâu thuẫn sau khi chạy | 6 phép quét SQL toàn database |
+
+Hai điểm về cách đo đáng nói, vì cả hai đều là bẫy:
+
+**Ticket code khác nhau ở hai lần gọi, có chủ ý.** Nếu cả hai lần dùng cùng generator, một vé
+trùng sẽ bị `tickets.ticket_code @unique` chặn và lỗi trông giống "đã bảo vệ". Dùng code khác
+nhau thì nếu guard hỏng, hai vé cho cùng một ghế sẽ **hiện ra** thay vì bị unique index che.
+
+**Các phép quét tự chứng minh mình bắt được lỗi.** Mỗi vi phạm được cố ý tạo trong một
+transaction rồi rollback; phép quét tương ứng phải báo > 0. Lần chạy in ra
+`6/6 phép quét bắt được`. Nếu một phép quét trả 0 ở bước này thì nó là **query hỏng**, không
+phải database sạch — một suite toàn xanh mà không thể đỏ thì không chứng minh gì.
+
+### Ghi chú dữ liệu: 36 ghế BOOKED mồ côi trong seed
+
+`cinema_bench` (và cả production) có **36 ghế `BOOKED` với `reservation_id`, `owner_booking_id`,
+`held_by_user_id` đều NULL** và không thuộc `booking_seats` nào. Đây là dữ liệu seed, không phải
+sản phẩm của code: cùng một con số ở cả hai database, không ghế nào trong đó gắn với đơn hàng.
+
+Ban đầu mình có một phép quét "ghế đang giữ/đã đặt phải có reservation" không giới hạn, nên nó
+báo 36 và **không bao giờ đỏ được nữa** (`36 ≤ baseline 36`). Đã sửa: phép quét chỉ xét ghế
+thuộc một đơn (`EXISTS booking_seats`). Nhờ vậy nó vẫn bắt được ghế mồ côi **mới** do code tạo
+ra, còn 36 hàng seed kia là chuyện dọn dữ liệu, không phải tiêu chí pass.
+
+### An toàn khi chạy
+
+Script **ghi** users, reservations, bookings, payments, tickets rồi xoá. Nó tự đổi `DATABASE_URL`
+sang database có tên chứa `bench` và **từ chối chạy** nếu không đúng — vì `.env` của dự án này
+trỏ vào TiDB production dùng chung. Mọi row tạo ra đều được ghi id và xoá theo đúng thứ tự FK;
+ghế được trả về `AVAILABLE`.
+
+---
+
 ## Kết quả tham chiếu phụ (máy dev 12 vCPU)
 
 Số này đo trên máy dev có RTT thấp tới TiDB, nên **gần với production hơn** về giá trị tuyệt
