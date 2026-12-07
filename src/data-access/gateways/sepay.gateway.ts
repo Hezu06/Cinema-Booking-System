@@ -117,18 +117,6 @@ function flagValue(value: boolean | string | undefined, fallback: boolean): bool
 }
 
 /**
- * Whether a failed lookup is worth repeating.
- *
- * Only transient failures: a meltdown on their side (429/5xx), a timeout, or a connection
- * error. A 401 means our credentials are wrong — repeating it just burns attempts — and a
- * successful answer is never retried, whatever it says.
- */
-function isRetryableFailure(result: { status: number } | { networkError: string }): boolean {
-  if ("networkError" in result) return true;
-  return result.status === 429 || result.status >= 500;
-}
-
-/**
  * Separates "the provider says this was never paid" from "we could not find out".
  *
  * This distinction is the whole point of the exercise: an unreachable or unauthorised
@@ -142,6 +130,52 @@ function unknownWith(
   extra: Record<string, unknown> = {},
 ): PaymentQueryResult {
   return { outcome: "UNKNOWN", retryable, errorCode, message, ...extra } as PaymentQueryResult;
+}
+
+/**
+ * Carries a transient failure into the circuit breaker.
+ *
+ * The breaker counts failures by catching a throw; a method that *returns* a failure
+ * object is counted as a success. SePay's lookups and account creation report failures as
+ * return values, so without this the breaker recorded every 503 as success and could never
+ * open — measured: 16 consecutive provider errors left it CLOSED with failedCalls=0, while
+ * VNPAY (which throws) opened correctly at the same volumes.
+ *
+ * Thrown only for failures that are the provider's fault (timeout, network, 429, 5xx). A
+ * 401 is our own misconfiguration and would just re-open the breaker on every recovery
+ * probe, so it is returned as an ordinary failure result instead.
+ */
+class SepayDependencyError<TResult> extends Error {
+  constructor(public readonly result: TResult) {
+    super("SePay dependency failure");
+    this.name = "SepayDependencyError";
+  }
+}
+
+/**
+ * Whether a lookup failure is transient, i.e. worth counting against the provider.
+ *
+ * Deliberately narrow: "order not on the first page" and "awaiting transfer" are answers
+ * the provider gave, not outages. Counting them would open the breaker during normal
+ * business, which would stop reconciliation exactly when customers are mid-transfer.
+ */
+function isTransientQueryFailure(result: PaymentQueryResult): boolean {
+  if (result.outcome !== "UNKNOWN") return false;
+  if (
+    result.errorCode === "SEPAY_NETWORK_ERROR" ||
+    result.errorCode === "SEPAY_TIMEOUT"
+  )
+    return true;
+  if (result.errorCode === "SEPAY_HTTP_ERROR") {
+    const status = Number(result.responseCode);
+    return status === 429 || status >= 500;
+  }
+  return false;
+}
+
+/** Transient account-creation failures, by the reason codes `createVirtualAccountOnce` returns. */
+function isTransientAccountFailure(reason: string): boolean {
+  return reason === "TIMEOUT" || reason === "NETWORK_ERROR" || /^HTTP_(429|5\d\d)$/.test(reason);
 }
 
 export class SepayGateway implements PaymentGateway, SepayGatewayPort {
@@ -328,23 +362,28 @@ export class SepayGateway implements PaymentGateway, SepayGatewayPort {
        * 5xx when opening the account should not fail the customer's checkout. The same
        * order code is reused across attempts, so a retry cannot create two accounts for one
        * order — SePay rejects a duplicate code.
+       *
+       * Transient failures are thrown so the breaker counts them; returning them would be
+       * scored as success and the breaker would never open.
        */
       return (await this.breaker.execute(
-        () =>
-          executeWithRetry(() => this.createVirtualAccountOnce(url, body, input), {
+        async () => {
+          const result = await executeWithRetry(() => this.createVirtualAccountOnce(url, body, input), {
             maxAttempts: this.queryMaxAttempts,
             baseDelayMs: this.queryRetryBaseMs,
             maxDelayMs: this.queryRetryMaxMs,
             totalDeadlineMs: this.queryTotalDeadlineMs,
-            shouldRetry: (result) =>
-              !result.ok &&
-              (result.reason === "TIMEOUT" ||
-                result.reason === "NETWORK_ERROR" ||
-                /^HTTP_(429|5\d\d)$/.test(result.reason)),
-          }),
+            shouldRetry: (result) => !result.ok && isTransientAccountFailure(result.reason),
+          });
+          if (!result.ok && isTransientAccountFailure(result.reason))
+            throw new SepayDependencyError(result);
+          return result;
+        },
         "createVirtualAccount",
       )) as { ok: true; account: SepayVirtualAccount } | { ok: false; reason: string };
     } catch (error) {
+      if (error instanceof SepayDependencyError)
+        return (error as SepayDependencyError<{ ok: false; reason: string }>).result;
       if (error instanceof CircuitBreakerError)
         return { ok: false, reason: "CIRCUIT_OPEN" };
       if (error instanceof CircuitBreakerTimeoutError)
@@ -419,8 +458,8 @@ export class SepayGateway implements PaymentGateway, SepayGatewayPort {
      */
     try {
       return (await this.breaker.execute(
-        () =>
-          executeWithRetry(() => this.queryPaymentOnce(data), {
+        async () => {
+          const result = await executeWithRetry(() => this.queryPaymentOnce(data), {
             maxAttempts: this.queryMaxAttempts,
             baseDelayMs: this.queryRetryBaseMs,
             maxDelayMs: this.queryRetryMaxMs,
@@ -430,10 +469,21 @@ export class SepayGateway implements PaymentGateway, SepayGatewayPort {
               result.errorCode === "SEPAY_HTTP_ERROR" &&
               (result.responseCode === "429" ||
                 Number(result.responseCode) >= 500),
-          }),
+          });
+          /**
+           * Report a provider outage to the breaker, which only counts thrown errors.
+           * Returning the failure here would be scored as a success and the breaker would
+           * never open (it was measured doing exactly that).
+           */
+          if (isTransientQueryFailure(result)) throw new SepayDependencyError(result);
+          return result;
+        },
         "queryPayment",
       )) as PaymentQueryResult;
     } catch (error) {
+      // The thrown value carries the real result; hand it back unchanged.
+      if (error instanceof SepayDependencyError)
+        return (error as SepayDependencyError<PaymentQueryResult>).result;
       if (error instanceof CircuitBreakerError)
         return unknownWith("SEPAY_NETWORK_ERROR", `Circuit open: ${error.message}`, true);
       if (error instanceof CircuitBreakerTimeoutError)
