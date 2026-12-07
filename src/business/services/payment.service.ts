@@ -16,16 +16,16 @@ import { parseVnpayDate } from "../utils/vnpay-date.util.js";
 import { randomUUID } from "node:crypto";
 import {
   SEPAY_ORDER_CODE_MAX_LENGTH,
-  type SepayGateway,
+  type SepayGatewayPort,
   type SepayWebhookBody,
-} from "../../data-access/gateways/sepay.gateway.js";
+} from "../interfaces/payment.interface.js";
 
 export class PaymentService {
   // Automatic confirmation email is delivered exclusively by the transactional outbox.
   constructor(
     private readonly paymentRepository: PaymentRepository,
     private readonly paymentGateway: PaymentGateway,
-    private readonly sepayGateway: SepayGateway,
+    private readonly sepayGateway: SepayGatewayPort,
     /**
      * Optional so existing container overrides and tests keep working. Cancelling a
      * checkout needs it to read the booking before asking the provider; without it that

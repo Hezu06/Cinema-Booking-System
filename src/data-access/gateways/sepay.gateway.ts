@@ -30,9 +30,20 @@ import {
   CircuitBreakerTimeoutError,
 } from "../resilience/circuit-breaker.js";
 import { executeWithRetry } from "../resilience/retry.js";
+import {
+  SEPAY_ORDER_CODE_MAX_LENGTH,
+  type SepayGatewayPort,
+  type SepayVirtualAccountDetails,
+  type SepayWebhookBody,
+} from "../../business/interfaces/payment.interface.js";
 
-/** SePay rejects order_code longer than this. */
-export const SEPAY_ORDER_CODE_MAX_LENGTH = 15;
+/**
+ * The canonical definitions now live in the business interface layer, because that is who
+ * consumes them. Re-exported here so existing imports keep working.
+ */
+export { SEPAY_ORDER_CODE_MAX_LENGTH };
+export type { SepayVirtualAccountDetails, SepayWebhookBody };
+export type SepayVirtualAccount = SepayVirtualAccountDetails;
 /** Webhook timestamps older than this are rejected to blunt replay attacks. */
 export const SEPAY_WEBHOOK_TOLERANCE_SECONDS = 300;
 
@@ -78,31 +89,6 @@ interface SepayOrderPayload {
 }
 
 /** Shape of the webhook SePay posts on an incoming transfer. */
-export interface SepayWebhookBody {
-  id?: number | string;
-  gateway?: string;
-  transactionDate?: string;
-  accountNumber?: string;
-  subAccount?: string;
-  code?: string | null;
-  content?: string;
-  transferType?: string;
-  transferAmount?: number;
-  accumulated?: number;
-  referenceCode?: string;
-}
-
-export interface SepayVirtualAccount {
-  orderCode: string;
-  orderId: string;
-  virtualAccountNumber: string;
-  virtualAccountHolder: string;
-  bankName: string;
-  amount: number;
-  /** ISO timestamp after which the VA is no longer payable. */
-  expiresAt: string | null;
-}
-
 function asString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
@@ -158,7 +144,7 @@ function unknownWith(
   return { outcome: "UNKNOWN", retryable, errorCode, message, ...extra } as PaymentQueryResult;
 }
 
-export class SepayGateway implements PaymentGateway {
+export class SepayGateway implements PaymentGateway, SepayGatewayPort {
   private readonly accessKey: string;
   private readonly webhookSecret: string;
   private readonly bankAccountId: string;

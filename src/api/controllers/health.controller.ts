@@ -64,6 +64,9 @@ export async function readinessHandler(_request: Request, response: Response) {
 export function dependencyHealthHandler(_request: Request, response: Response) {
   const result = healthService.getDependencyStatus({
     vnpay: breakerFrom(container.vnpayGateway),
+    // Both payment routes are reported even when one is switched off: the circuit state is
+    // what distinguishes "disabled on purpose" from "disabled and also failing".
+    sepay: breakerFrom(container.sepayGateway),
     brevo: breakerFrom(container.emailGateway),
     tmdb: breakerFrom(container.tmdbGateway),
     google: breakerFrom(container.googleOAuthGateway),

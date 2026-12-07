@@ -184,3 +184,72 @@ export interface PaymentRepository {
     };
   }): Promise<{ released: boolean; releasedSeatCount: number }>;
 }
+
+/**
+ * SePay virtual-account capability, expressed in business terms.
+ *
+ * Declared here rather than imported from the gateway on purpose. The service orchestrates a
+ * transfer checkout — it decides when to open an account, when to trust the provider's answer
+ * and when to release seats — and none of that should depend on a class that happens to live
+ * in the data-access layer. Depending on the concrete gateway also made the service
+ * untestable: exercising "a pending order keeps the seats" required constructing a real HTTP
+ * client.
+ *
+ * The gateway implements this interface, so the wiring is unchanged; only the direction of
+ * the dependency is.
+ */
+export interface SepayGatewayPort {
+  /** Whether new transfer checkouts may be opened. */
+  isEnabled(): boolean;
+  /** Whether the credentials needed to talk to the provider are present. */
+  isConfigured(): boolean;
+  /** Issues the account the customer pays into, or reports why it could not. */
+  createVirtualAccount(input: {
+    orderCode: string;
+    amount: number;
+  }): Promise<
+    | { ok: true; account: SepayVirtualAccountDetails }
+    | { ok: false; reason: string }
+  >;
+  /** Asks the provider about an order; absence is reported as UNKNOWN, never as unpaid. */
+  queryPayment(data: PaymentQueryRequest): Promise<PaymentQueryResult>;
+  /** Verifies the HMAC signature over the raw webhook body. */
+  verifyWebhookSignature(input: {
+    rawBody: Buffer | string;
+    signature: string | undefined;
+    timestamp: string | undefined;
+    nowSeconds?: number;
+  }): boolean;
+  /** Interprets a webhook body, or null when it is not an inbound order transfer. */
+  parseTransfer(body: SepayWebhookBody): ProcessPaymentCallbackData | null;
+}
+
+/** The account details a customer needs in order to pay. */
+export interface SepayVirtualAccountDetails {
+  orderCode: string;
+  orderId: string;
+  virtualAccountNumber: string;
+  virtualAccountHolder: string;
+  bankName: string;
+  /** ISO timestamp after which the account is no longer payable. */
+  expiresAt: string | null;
+  amount: number;
+}
+
+/** Shape of the transfer notification the provider posts to our webhook. */
+export interface SepayWebhookBody {
+  id?: number | string;
+  gateway?: string;
+  transactionDate?: string;
+  accountNumber?: string;
+  subAccount?: string;
+  code?: string | null;
+  content?: string;
+  transferType?: string;
+  transferAmount?: number;
+  accumulated?: number;
+  referenceCode?: string;
+}
+
+/** SePay rejects order codes longer than this. */
+export const SEPAY_ORDER_CODE_MAX_LENGTH = 15;
