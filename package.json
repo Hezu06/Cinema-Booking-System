@@ -31,7 +31,8 @@
     "test:abandoned-checkout": "tsx scripts/test-abandoned-checkout.ts",
     "test:health-resilience": "tsx scripts/test-health-and-resilience.ts",
     "test:expiration": "tsx scripts/test-expiration.ts",
-    "test:sepay-resilience": "tsx scripts/test-sepay-resilience.ts"
+    "test:sepay-resilience": "tsx scripts/test-sepay-resilience.ts",
+    "test:outbox": "tsx scripts/test-outbox.ts"
   },
   "repository": {
     "type": "git",
