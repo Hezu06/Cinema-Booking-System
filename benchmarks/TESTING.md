@@ -93,26 +93,27 @@ PAYMENT_RESILIENCE_PROFILE=G2 npm run test:payment-resilience   # xem cảnh bá
 | # | Test | Lệnh | Branch | Trạng thái | Đỏ được? |
 |---|---|---|---|---|---|
 | 1 | Retry/backoff/jitter | `test:retry` | `test/hezu/retry-backoff-deadline` | 22/22 | ✅ đã sabotage 3 cơ chế |
-| 2 | VNPAY URL signing | `test:vnpay` | `develop` | pass | ⚠️ chưa kiểm chứng |
+| 2 | VNPAY URL signing | `test:vnpay` | `develop` | pass | ✅ sabotage bỏ `×100` → exit 1 |
 | 3 | SePay breaker + webhook | `test:sepay-resilience` | `fix/hezu/sepay-breaker-never-opens` | 23/23 | ✅ chạy trên code cũ: 19/23 |
-| 4 | Circuit breaker toàn hệ | `test:all-circuit-breakers` | `develop` | pass | ⚠️ chưa kiểm chứng |
-| 5 | Google breaker | `test:google-circuit-breaker` | `develop` | pass | ⚠️ chưa kiểm chứng |
+| 4 | Circuit breaker toàn hệ | `test:all-circuit-breakers` | `develop` | pass | ✅ sabotage breaker không trip → exit 1 |
+| 5 | Google breaker | `test:google-circuit-breaker` | `develop` | pass | ✅ sabotage breaker không trip → exit 1 |
 | 6 | Payment resilience G0/G1/G2 | `PAYMENT_RESILIENCE_PROFILE=G2` | `develop` | pass | ✅ G2 assert breaker OPEN |
-| 7 | Health & readiness | `test:health-resilience` | `develop` | pass | ⚠️ chưa kiểm chứng |
-| 8 | Ingress & throttling | `test:ingress` | `develop` | pass | ✅ assert 4×200 + 3×503 |
-| 9 | Rate limit & cache | `test:rate-limit-and-cache` | `develop` | pass | ⚠️ cache yếu, xem 7.3 |
+| 7 | Health & readiness | `test:health-resilience` | `develop` | pass | ✅ sabotage readiness luôn READY → exit 1 |
+| 8 | Ingress & throttling | `test:ingress` | `develop` | pass | ✅ sabotage tắt gatekeeper secret → exit 1 |
+| 9 | Rate limit & cache | `test:rate-limit-and-cache` | `develop` | pass | ✅ **đã sửa** — xem 7.3 |
 | 10 | Abandoned checkout | `test:abandoned-checkout` | `develop` | 11/11 | ✅ mock 91 vs 99 |
 | 11 | Expiration | `test:expiration` | `develop` | 11/11 | ✅ chạy trên code cũ |
 | 12 | Toàn vẹn dữ liệu | `test:data-integrity` | `feat/hezu/data-integrity-test` | 20/20 | ✅ phá 6/6 sweep |
 | 13 | Outbox lease/fencing | `test:outbox` | `test/hezu/outbox-lease-fencing` | 20/20 | ✅ đã sabotage 3 cơ chế |
 
-**Tổng: 13 test.** Sáu test tự in tổng số assertion khi chạy (**107**): retry 22, sepay 23,
-integrity 20, outbox 20, abandoned 11, expiration 11. Bảy test còn lại viết assertion trực tiếp
-không có tổng thống nhất, nên **không có con số tổng đáng tin cho cả bộ** — đừng trích một con số
-duy nhất.
+**Tổng: 13 test, cả 13 đã được chứng minh là có thể thất bại.**
 
-Trong 13 test, **8 đã được chứng minh là có thể thất bại**. **4 test còn ở branch riêng, chờ
-merge** (`test:sepay-resilience`, `test:data-integrity`, `test:outbox`, `test:retry`).
+Sáu test tự in tổng số assertion khi chạy (**107**): retry 22, sepay 23, integrity 20,
+outbox 20, abandoned 11, expiration 11. Bảy test còn lại viết assertion trực tiếp không có tổng
+thống nhất, nên **không có con số tổng đáng tin cho cả bộ** — đừng trích một con số duy nhất.
+
+**4 test còn ở branch riêng, chờ merge** (`test:sepay-resilience`, `test:data-integrity`,
+`test:outbox`, `test:retry`).
 
 ---
 
@@ -300,8 +301,12 @@ là tiền đã chuyển mà hệ thống không bao giờ ghi nhận.
 
 ### 5.4 Cache-aside
 
-Nằm trong `test:rate-limit-and-cache`. **Đây là test yếu nhất trong bộ** — xem
-[lỗ hổng 7.3](#73-test-cache-chỉ-assert-key-tồn-tại-không-assert-hit-nhanh-hơn).
+Nằm trong `test:rate-limit-and-cache`. **Test này từng là test giả** — không thể đỏ vì
+`process.exit(0)` trong `finally` nuốt mọi lỗi. Đã sửa; xem
+[mục 7.3](#73-testrate-limit-and-cache-từng-là-test-giả--đã-sửa).
+
+Nó assert cơ chế (key được ghi, hai response giống nhau), **không** assert "hit nhanh hơn miss" —
+chênh lệch trên máy local chỉ ~3%, là nhiễu. Độ trễ đường cache do benchmark tải đo.
 
 ### 5.5 Health & readiness
 
@@ -353,18 +358,32 @@ sai (ví dụ gửi email cho booking đã huỷ), test hiện tại không bắ
 Rủi ro trung bình: logic ở `runOnce` ngắn và có guard `status !== "CONFIRMED"`, nhưng chưa có
 gì chạy lại nó.
 
-### 7.3 `test:cache` chỉ assert key tồn tại, không assert hit nhanh hơn
+### 7.3 `test:rate-limit-and-cache` từng là test giả — đã sửa
 
-```
-1st Request (Cache Miss): 113.94 ms
-2nd Request (Cache Hit):  110.10 ms   ← chênh 3%
-```
+**Đây là lỗi nặng nhất tìm được trong bộ test, và nó nằm ở chính test chứ không ở code.**
 
-Test assert `redis.exists('movies:all')`, **không** assert hit nhanh hơn miss. Với chênh lệch 3%,
-nó không phân biệt được "cache có tác dụng" với "request 2 cũng đi DB".
+Hai khiếm khuyết cộng lại khiến test này **không thể đỏ**:
 
-Cách kiểm chứng chắc hơn: đo nhiều lần và so p50, hoặc chặn DB rồi xem request 2 còn trả được
-không.
+1. Rate limiter không bao giờ trả 429 → chỉ `console.warn`, rồi đi tiếp.
+2. `finally { … process.exit(0) }` — `finally` chạy **trước** khi exception thoát ra, nên
+   `process.exit(0)` kết thúc process với mã **thành công** kể cả khi assert bên trong `try`
+   vừa ném lỗi.
+
+Đo được: sabotage auth limiter thành `limit: 100000` (rate limiting hỏng hoàn toàn) → test in
+`⚠️ Rate Limiter chưa chặn ở request #6.` và **exit 0**. Thêm assert vào cũng **không cứu được**,
+vì `process.exit(0)` trong `finally` vẫn nuốt lỗi — phải sửa cả hai chỗ mới đỏ được.
+
+Đã sửa:
+- Bỏ `process.exit(0)` khỏi `finally` (cleanup không được quyết định kết luận).
+- Rate limiter không trả 429 → **throw**.
+- Cache: assert key được ghi **và** hai response giống nhau.
+
+Về phần cache: **không** assert "hit nhanh hơn miss". Đo được 113.9 ms miss vs 110.1 ms hit
+(~3%) — chênh lệch đó là nhiễu, assert nó sẽ flaky chứ không có nghĩa. Cái kiểm chứng được là cơ
+chế: key được ghi, và cache không phục vụ dữ liệu khác. Độ trễ của đường cache do benchmark tải
+đo ([README.md](README.md)), đúng chỗ của nó.
+
+Sau khi sửa: sabotage limiter → **exit 1** với thông điệp rõ ràng.
 
 ### 7.4 `test-email-verification` ghi vào production
 
@@ -403,12 +422,22 @@ Rút ra từ các lỗi thật đã mắc trong quá trình làm.
 Suite xanh không chứng minh gì. Trước khi tin một test, hoặc sabotage code để xem nó đỏ, hoặc
 chạy nó trên bản code trước khi sửa.
 
-Đã có **hai** trường hợp test của chính mình là vacuous:
+Đã có **ba** trường hợp test của chính mình không thể đỏ:
 - Phép quét SQL "ghế phải có reservation" báo 36 và không bao giờ đỏ lại được vì bị chặn bởi
   baseline (`36 ≤ 36`).
 - Test 2 của outbox vẫn xanh 20/20 khi phá `findMany`, vì `claim()` luôn tìm được row khác.
+- `test:rate-limit-and-cache` in cảnh báo rồi `exit 0`, và `process.exit(0)` trong `finally`
+  nuốt mọi assert — xem [7.3](#73-testrate-limit-and-cache-từng-là-test-giả--đã-sửa).
 
-Cách phòng: với mỗi bất biến, **cố ý tạo vi phạm** và assert rằng check báo lỗi.
+Cách phòng: với mỗi bất biến, **cố ý tạo vi phạm** và assert rằng check báo lỗi. Cụ thể là
+sabotage code nguồn, chạy test, xác nhận **exit code ≠ 0**, rồi khôi phục.
+
+> **Kiểm tra exit code, không đọc log.** `npx tsx … | tail` và `npx tsx … 2>&1 | grep` đều trả
+> mã thoát của **pipe**, không phải của test — một test đỏ vẫn hiện `EXIT=0` nếu bạn đọc sai
+> cách. Dùng `> /tmp/out 2>&1; echo $?` hoặc `if ! npx tsx …; then …`.
+
+> **`process.exit(0)` trong `finally` là bẫy.** `finally` chạy trước khi exception thoát ra, nên
+> nó biến mọi thất bại thành thành công. Cleanup không được quyết định kết luận.
 
 ### 8.2 Fixture phải nói cùng "phương ngữ" với production
 
