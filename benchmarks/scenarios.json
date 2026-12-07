@@ -1,0 +1,152 @@
+{
+  "schemaVersion": 1,
+  "description": "Input definition for benchmarks/bench_runner.py. Both the 'before' and 'after' runs must use this exact file so the comparison is apples-to-apples. Only read-only public endpoints are enabled by default: no scenario writes to the database.",
+  "defaults": {
+    "concurrency": 16,
+    "timeoutMs": 20000,
+    "rotateClientIp": true,
+    "samplingIntervalMs": 200,
+    "warmupRequests": 5,
+    "ipsPerScenario": 20,
+    "sliceBudgetFraction": 0.7,
+    "_ipsPerScenarioNote": "20 x 7 scenario = 140/lan chay; 762 dia chi du cho 5 lan chay lien tiep, nen before+after khong tran pool."
+  },
+  "endpoints": {
+    "health": {
+      "path": "/health",
+      "auth": "none",
+      "rateLimited": false,
+      "notes": "Liveness. Exempt from gatekeeper, globalLimiter and throttling. Pure in-process response, no DB. Use it as the control series."
+    },
+    "movies": {
+      "path": "/api/movies",
+      "auth": "none",
+      "rateLimited": true,
+      "notes": "Prisma findMany on Movie, ordered by releaseDate desc. Behind the Redis cache-aside key 'movies:all' (TTL 300s) in current HEAD; no cache at 99a7c56. Single-table read."
+    },
+    "cinemas": {
+      "path": "/api/cinemas",
+      "auth": "none",
+      "rateLimited": true,
+      "notes": "Prisma findMany on Cinema. Cache key 'cinemas:all' (TTL 300s). Single-table read."
+    },
+    "showtimes": {
+      "path": "/api/showtimes",
+      "auth": "none",
+      "rateLimited": true,
+      "notes": "Prisma findMany with joins to Movie/Room. Cache key 'showtimes:query:<filter>' (TTL 180s). Heaviest read endpoint."
+    }
+  },
+  "scenarios": [
+    {
+      "id": "health_baseline",
+      "name": "GET /health — in-process control series",
+      "path": "/health",
+      "method": "GET",
+      "concurrency": 8,
+      "durationSeconds": 10,
+      "rateLimited": false,
+      "warmupRequests": 3,
+      "notes": "Establishes the harness/network floor. If this is slow, the client or the network is the bottleneck, not the application."
+    },
+    {
+      "id": "movies_steady",
+      "name": "GET /api/movies — steady read load",
+      "path": "/api/movies",
+      "method": "GET",
+      "concurrency": 16,
+      "durationSeconds": 20,
+      "warmupRequests": 5
+    },
+    {
+      "id": "cinemas_steady",
+      "name": "GET /api/cinemas — secondary read load",
+      "path": "/api/cinemas",
+      "method": "GET",
+      "concurrency": 8,
+      "durationSeconds": 15,
+      "warmupRequests": 3
+    },
+    {
+      "id": "showtimes_steady",
+      "name": "GET /api/showtimes — join-heavy read load",
+      "path": "/api/showtimes",
+      "method": "GET",
+      "concurrency": 8,
+      "durationSeconds": 15,
+      "warmupRequests": 3
+    },
+    {
+      "id": "mixed_reads",
+      "name": "Mixed public reads — 3 endpoints round-robin",
+      "paths": [
+        "/api/movies",
+        "/api/cinemas",
+        "/api/showtimes"
+      ],
+      "method": "GET",
+      "concurrency": 24,
+      "durationSeconds": 20,
+      "warmupRequests": 6,
+      "notes": "Closest approximation of an organic browsing mix. Use this as the headline number."
+    },
+    {
+      "id": "limiter_check",
+      "name": "Rate-limiter behaviour — 320 requests from ONE client IP",
+      "path": "/api/movies",
+      "method": "GET",
+      "concurrency": 4,
+      "requests": 320,
+      "rotateClientIp": false,
+      "expectedStatuses": [
+        200,
+        429
+      ],
+      "warmupRequests": 0,
+      "notes": "Deliberately exceeds the 300 req / 15 min budget of a single IP. Expect the first ~300 responses to be 200 and the rest 429 RATE_LIMIT_EXCEEDED. This scenario documents the limiter; it is NOT a throughput measurement. On a build without the limiter (99a7c56) all 320 return 200.",
+      "expectation": {
+        "rateLimited": ">0 on current HEAD, 0 on 99a7c56"
+      },
+      "probeFreshClientIp": true
+    },
+    {
+      "id": "probe_invalid_param",
+      "name": "GET /api/showtimes?movieId=not-a-uuid — validation path",
+      "path": "/api/showtimes?movieId=not-a-uuid",
+      "method": "GET",
+      "concurrency": 4,
+      "durationSeconds": 5,
+      "rateLimited": true,
+      "expectedStatuses": [
+        400
+      ],
+      "warmupRequests": 0,
+      "notes": "Exercises Zod validation + the 400 error envelope without touching the database. Shows the cost of the middleware chain itself. 400 is the intended outcome here, so it is recorded as 'expected', never as success."
+    }
+  ],
+  "writeScenarios": {
+    "_warning": "NOT enabled. These change production data and require a disposable database. Listed only so the omission is explicit.",
+    "auth_login": {
+      "path": "/api/auth/login",
+      "method": "POST",
+      "body": {
+        "email": "loadtest@example.invalid",
+        "password": "WrongPassword123!"
+      },
+      "risk": "writes-rate-limit-counters-only",
+      "notes": "Auth limiter is 5 requests / 60s per IP, so this saturates almost instantly. It only contains failed logins, but it consumes the auth budget of whatever IP it is run from."
+    },
+    "booking_hold": {
+      "path": "/api/bookings/hold",
+      "method": "POST",
+      "body": {
+        "showtimeId": "<uuid>",
+        "seatIds": [
+          "<uuid>"
+        ]
+      },
+      "risk": "writes-production-data",
+      "notes": "Creates HELD seat rows. Requires a JWT and the seat-hold limiter is 10/min per user. Never enable against the shared TiDB."
+    }
+  }
+}

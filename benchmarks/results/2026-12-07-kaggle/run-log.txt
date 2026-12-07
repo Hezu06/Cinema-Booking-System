@@ -1,0 +1,274 @@
+==============================================================================
+CELL 2  (exec=30)
+==============================================================================
+platform : Linux-6.18.55+-x86_64-with-glibc2.39
+python   : 3.13.18
+node     : /tools/node/bin/node
+npm      : /tools/node/bin/npm
+vCPU     : 4 (giả định 4 )
+RAM GB   : 31.3 (giả định 16 )
+work dir : /kaggle/working/cbs
+target   : http://127.0.0.1:3000
+
+
+==============================================================================
+CELL 4  (exec=31)
+==============================================================================
+REPO_REF = '99a7c56'   LABEL = 'before'
+$ /tools/node/bin/node --version
+v22.23.4
+$ /tools/node/bin/node --version
+v22.23.4
+Đã có /kaggle/working/cbs/repo, fetch lại...
+$ /usr/bin/git fetch --all --tags
+$ /usr/bin/git checkout 99a7c56
+$ /usr/bin/git rev-parse HEAD
+99a7c566762188b2ec5a33aa4366f5e118b43206
+$ /usr/bin/git log -1 --format=%h %ci %s
+99a7c56 2026-10-27 19:35:18 +0700 fix(prisma): support SSL connection for TiDB Cloud and serverless MySQL
+
+commit : 99a7c566762188b2ec5a33aa4366f5e118b43206
+subject: 99a7c56 2026-10-27 19:35:18 +0700 fix(prisma): support SSL connection for TiDB Cloud and serverless MySQL
+
+
+==============================================================================
+CELL 6  (exec=32)
+==============================================================================
+DB host: gateway01.ap-southeast-1.prod.aws.tidbcloud.com:4000
+
+CẢNH BÁO: DATABASE_URL trông giống TiDB PRODUCTION.
+Chỉ tiếp tục nếu bạn chỉ chạy scenario read-only (mặc định của notebook này).
+
+
+==============================================================================
+CELL 8  (exec=33)
+==============================================================================
+$ /tools/node/bin/npm ci --no-audit --no-fund
+added 345 packages in 9s
+$ /tools/node/bin/npm run build
+> cinema-booking-system@1.0.0 prebuild
+> npm run prisma:generate
+
+
+> cinema-booking-system@1.0.0 prisma:generate
+> prisma generate
+
+
+✔ Generated Prisma Client (7.10.0) to ./generated/prisma in 246ms
+
+
+> cinema-booking-system@1.0.0 build
+> tsc
+
+Build OK: /kaggle/working/cbs/repo/dist/src/server.js
+
+
+==============================================================================
+CELL 10  (exec=34)
+==============================================================================
+Không có server nào đang chạy.
+server pid: 827 log: /kaggle/working/cbs/server.log
+health: 200 — server sẵn sàng sau 0.0 s
+
+
+==============================================================================
+CELL 12  (exec=35)
+==============================================================================
+Kiểm tra endpoint:
+  200      2.3ms  /health  
+  200    499.9ms  /api/movies  
+  200    514.3ms  /api/cinemas  
+  200   1537.6ms  /api/showtimes  
+
+health/ready (cần DB):   200    510.3ms  /health/ready  (readiness: DB bắt buộc)
+
+
+==============================================================================
+CELL 14  (exec=36)
+==============================================================================
+status: 200
+RateLimit: limit=300, remaining=299, reset=900
+
+=> limiter có hiệu lực: 300 request/cửa sổ, còn 299.
+   Một IP chỉ chịu được 299 request nữa trước khi 429.
+
+
+==============================================================================
+CELL 16  (exec=37)
+==============================================================================
+bench label: before
+bench harness: /kaggle/input/datasets/hezu06/benchmarks
+  (đã ghim vào /kaggle/working/cbs/harness để cả before và after dùng chung)
+bench dir: /kaggle/working/cbs/harness
+Chạy suite (label=before, pid=827)...
+
+==============================================================================
+ CBS BENCHMARK  label=before  target=http://127.0.0.1:3000
+ commit=99a7c566762188b2ec5a33aa4366f5e118b43206  node=2a09e8e82155  cpus=4
+ ipPool=280  globalLimit=300/900s per IP  authLimit=5/60s per IP
+ sampling PID=827 every 200ms
+==============================================================================
+
+> health_baseline: GET /health — in-process control series
+IP ADDRESS SPACE EXHAUSTED: needed 280 unused addresses but only 201 were left, so 79 address(es) were reused and their 429s are not a property of the code under test. Wait 15 minutes before trusting this run.
+  requests=23081  rps=2307.2  p50=3ms p95=7ms p99=11ms max=27ms
+  statuses={"200": 23081}
+  rate-limit: not applied to this route; 578 req from the busiest of 40 IP(s)
+
+> movies_steady: GET /api/movies — steady read load
+  requests=519  rps=25.3  p50=542ms p95=626ms p99=690ms max=829ms
+  statuses={"200": 519}
+  rate-limit: max 13 req to one IP (40 IPs used) -> OK
+
+> cinemas_steady: GET /api/cinemas — secondary read load
+  requests=324  rps=21.2  p50=338ms p95=361ms p99=498ms max=517ms
+  statuses={"200": 324}
+  rate-limit: max 9 req to one IP (40 IPs used) -> OK
+
+> showtimes_steady: GET /api/showtimes — join-heavy read load
+  requests=72  rps=4.6  p50=1188ms p95=1294ms p99=1512ms max=1800ms
+  statuses={"200": 72}
+  rate-limit: max 2 req to one IP (40 IPs used) -> OK
+
+> mixed_reads: Mixed public reads — 3 endpoints round-robin
+  requests=238  rps=11.0  p50=1032ms p95=3255ms p99=3315ms max=3338ms
+  statuses={"200": 238}
+  rate-limit: max 6 req to one IP (40 IPs used) -> OK
+
+> limiter_check: Rate-limiter behaviour — 320 requests from ONE client IP
+  limiter_check: limiter probe -> ip=198.51.100.1 detected=True remaining=299
+  requests=320  rps=8.8  p50=498ms p95=520ms p99=529ms max=548ms
+  statuses={"200": 299, "429": 21}
+  errorCodes={"RATE_LIMIT_EXCEEDED": 21}
+  rate-limit: max 320 req to one IP (1 IPs used) -> OVER BUDGET
+  note: stopped at the 320-request budget (rate-limit headroom), not at the time limit — RPS covers a shorter interval, so read it as a floor
+  NOTE 21 responses were HTTP 429 (6.6% of samples); they are excluded from success, not counted as throughput wins
+
+> probe_invalid_param: GET /api/showtimes?movieId=not-a-uuid — validation path
+  requests=7748  rps=1548.8  p50=2ms p95=4ms p99=6ms max=14ms
+  statuses={"400": 7748}
+  errorCodes={"VALIDATION_ERROR": 7748}
+  rate-limit: max 194 req to one IP (40 IPs used) -> OK
+
+==============================================================================
+ result written to /kaggle/working/cbs/results/before-20261207-080858.json
+ peak CPU 23.3% of one core, peak RSS 171.9 MB
+==============================================================================
+
+Kết quả: /kaggle/working/cbs/results/before-20261207-080858.json
+
+
+==============================================================================
+CELL 18  (exec=38)
+==============================================================================
+scenario               requests      rps     p50     p95     p99     max      2xx    429   5xx
+----------------------------------------------------------------------------------------------
+health_baseline          23,081  2,307.2     3ms     8ms    11ms    27ms   23,081      0     0
+movies_steady               519     25.3   542ms   626ms   690ms   829ms      519      0     0
+cinemas_steady              324     21.2   338ms   361ms   498ms   517ms      324      0     0
+showtimes_steady             72      4.6 1,188ms 1,294ms 1,512ms 1,800ms       72      0     0
+mixed_reads                 238     11.0 1,032ms 3,255ms 3,315ms 3,338ms      238      0     0
+limiter_check               320      8.8   498ms   520ms   529ms   548ms      299     21     0
+probe_invalid_param       7,748  1,548.8     2ms     4ms     6ms    14ms        0      0     0
+
+Commit: 99a7c566762188b2ec5a33aa4366f5e118b43206
+Sinh lúc: 2026-12-07T08:08:58+0000
+Môi trường: {'python': '3.13.18', 'platform': 'Linux-6.18.55+-x86_64-with-glibc2.39', 'cpuCount': 4, 'node': 'v22.23.4', 'npm': '10.8.2', 'psutil': '5.9.5', 'sanitized': True}
+
+errorCode theo scenario:
+  limiter_check: {'RATE_LIMIT_EXCEEDED': 21}
+  probe_invalid_param: {'VALIDATION_ERROR': 7748}
+
+
+==============================================================================
+CELL 20  (exec=39)
+==============================================================================
+Đã lưu: /kaggle/working/cbs/cpu_ram.png
+
+CPU: min 0.0%  median 0.0%  max 23.3%
+RSS: min 148.4 MB  max 171.9 MB  tăng 23.5 MB
+RSS nửa đầu đỉnh 171.9 MB, nửa sau đỉnh 150.0 MB
+RSS ổn định ở nửa sau (tăng trong nửa đầu là warm-up JIT/connection pool).
+
+
+==============================================================================
+CELL 23  (exec=40)
+==============================================================================
+before: /kaggle/working/cbs/results/before-20261207-080858.json
+after : /kaggle/working/cbs/results/after-20261207-080616.json
+================================================================================================
+ BEFORE: before  commit=99a7c566762188b2ec5a33aa4366f5e118b43206  2026-12-07T08:08:58+0000
+ AFTER : after  commit=d9c1b97bd0a0e21bea0c53a280fd903ff4498501  2026-12-07T08:06:16+0000
+================================================================================================
+scenario               metric         before      after      delta
+------------------------------------------------------------------
+health_baseline        rps            2307.2     2310.0      +0.1% better
+health_baseline        p50               3.0        3.0      +0.0%
+health_baseline        p95               7.5        7.4      -1.3% better
+health_baseline        p99              10.7       10.4      -2.8% better
+health_baseline        max              27.1       20.5     -24.4% better
+health_baseline        rateLimited        0.0        0.0        n/a
+health_baseline        serverErrors        0.0        0.0        n/a
+------------------------------------------------------------------
+movies_steady          rps              25.3       28.9     +14.2% better
+movies_steady          p50             542.2      551.0      +1.6%
+movies_steady          p95             625.6      653.5      +4.5%
+movies_steady          p99             689.5      690.6      +0.2%
+movies_steady          max             828.8      849.0      +2.4%
+movies_steady          rateLimited        0.0        0.0        n/a
+movies_steady          serverErrors        0.0        0.0        n/a
+------------------------------------------------------------------
+cinemas_steady         rps              21.2       23.8     +12.4% better
+cinemas_steady         p50             338.0      332.0      -1.8% better
+cinemas_steady         p95             361.0      348.2      -3.5% better
+cinemas_steady         p99             498.3      361.6     -27.4% better
+cinemas_steady         max             516.6      527.7      +2.1%
+cinemas_steady         rateLimited        0.0        0.0        n/a
+cinemas_steady         serverErrors        0.0        0.0        n/a
+------------------------------------------------------------------
+showtimes_steady       rps               4.6        6.6     +42.0% better
+showtimes_steady       p50            1187.8     1177.1      -0.9% better
+showtimes_steady       p95            1294.1     1307.8      +1.1%
+showtimes_steady       p99            1512.4     1369.6      -9.4% better
+showtimes_steady       max            1799.9     1454.1     -19.2% better
+showtimes_steady       rateLimited        0.0        0.0        n/a
+showtimes_steady       serverErrors        0.0        0.0        n/a
+------------------------------------------------------------------
+mixed_reads            rps              11.0       14.3     +29.9% better
+mixed_reads            p50            1032.5     1027.8      -0.5% better
+mixed_reads            p95            3254.7     3241.7      -0.4% better
+mixed_reads            p99            3315.1     3288.5      -0.8% better
+mixed_reads            max            3337.5     3447.6      +3.3%
+mixed_reads            rateLimited        0.0        0.0        n/a
+mixed_reads            serverErrors        0.0        0.0        n/a
+------------------------------------------------------------------
+limiter_check          rps               8.8        8.8      +0.1% better
+limiter_check          p50             497.6      491.9      -1.1% better
+limiter_check          p95             520.0      528.1      +1.6%
+limiter_check          p99             529.1      542.6      +2.6%
+limiter_check          max             547.6      738.4     +34.8%
+limiter_check          rateLimited       21.0       21.0      +0.0%
+limiter_check          serverErrors        0.0        0.0        n/a
+------------------------------------------------------------------
+probe_invalid_param    rps            1548.8     1575.2      +1.7% better
+probe_invalid_param    p50               2.0        1.9      -5.0% better
+probe_invalid_param    p95               4.4        4.2      -4.5% better
+probe_invalid_param    p99               6.4        6.7      +4.7%
+probe_invalid_param    max              13.7       17.8     +29.9%
+probe_invalid_param    rateLimited        0.0        0.0        n/a
+probe_invalid_param    serverErrors        0.0        0.0        n/a
+------------------------------------------------------------------
+process                peakCPU%         23.3       49.9    +114.2%
+process                peakRSS         171.9      233.1     +35.6%
+================================================================================================
+rps higher is better; latency lower is better; 429 and 5xx are never success.
+
+
+==============================================================================
+CELL 25  (exec=41)
+==============================================================================
+Dừng server pid 827 ...
+Server đã dừng (rc= 0 )
+port 3000 = còn mở
+CẢNH BÁO: vẫn còn process giữ port. Kiểm tra bằng: !ps aux | grep server.js
+
