@@ -5,6 +5,37 @@ sau** khi tối ưu. Thiết kế để chạy trên Kaggle (không Docker, khô
 
 Đọc hết mục **An toàn** trước khi chạy bất cứ điều gì.
 
+> **Tìm tài liệu kiểm thử?** File này chỉ nói về **hiệu năng** (RPS, latency, CPU/RAM).
+> Danh sách toàn bộ test đúng/sai — circuit breaker, retry, tranh chấp ghế, outbox, toàn vẹn
+> dữ liệu — nằm ở **[TESTING.md](TESTING.md)**, có mục lục và bảng tổng hợp.
+
+---
+
+## Mục lục
+
+- [Nội dung thư mục](#nội-dung-thư-mục)
+- [Đo cái gì](#đo-cái-gì)
+- [Chạy trên Kaggle](#chạy-trên-kaggle)
+  - [Vì sao phải upload `benchmarks/` thành Dataset](#vì-sao-phải-upload-benchmarks-thành-dataset)
+  - [Các bước](#các-bước)
+- [⚠️ An toàn — đọc trước](#-an-toàn--đọc-trước)
+  - [1. Không bao giờ trỏ `DATABASE_URL` vào production để chạy scenario ghi](#1-không-bao-giờ-trỏ-database_url-vào-production-để-chạy-scenario-ghi)
+  - [1b. Cách an toàn nhất: dựng database bench riêng](#1b-cách-an-toàn-nhất-dựng-database-bench-riêng)
+  - [2. Rate limiting sẽ bóp méo phép đo nếu không xử lý](#2-rate-limiting-sẽ-bóp-méo-phép-đo-nếu-không-xử-lý)
+  - [3. Một instance Kaggle không nói được gì về scale ngang](#3-một-instance-kaggle-không-nói-được-gì-về-scale-ngang)
+- [Kết quả khoẻ mạnh vs bất thường](#kết-quả-khoẻ-mạnh-vs-bất-thường)
+- [Endpoint public (không cần JWT)](#endpoint-public-không-cần-jwt)
+- [So sánh trước / sau: commit nào dùng được](#so-sánh-trước--sau-commit-nào-dùng-được)
+- [Giới hạn đã biết](#giới-hạn-đã-biết)
+  - [Về việc đợi giữa hai lần chạy](#về-việc-đợi-giữa-hai-lần-chạy)
+- [Kết quả chính - Kaggle 2026-12-07, Redis bật](#kết-quả-chính---kaggle-2026-12-07-redis-bật)
+  - [Bảng so sánh](#bảng-so-sánh)
+  - [Ba kết luận, kèm bằng chứng](#ba-kết-luận-kèm-bằng-chứng)
+  - [CPU: nút thắt là mạng, không phải tính toán](#cpu-nút-thắt-là-mạng-không-phải-tính-toán)
+  - [RSS: tăng nhẹ, không rò rỉ](#rss-tăng-nhẹ-không-rò-rỉ)
+  - [Một outlier đáng điều tra](#một-outlier-đáng-điều-tra)
+- [Kết quả tham chiếu phụ (máy dev 12 vCPU)](#kết-quả-tham-chiếu-phụ-máy-dev-12-vcpu)
+
 ---
 
 ## Nội dung thư mục
@@ -16,6 +47,7 @@ sau** khi tối ưu. Thiết kế để chạy trên Kaggle (không Docker, khô
 | `bench_runner.py` | Engine đo. Chạy độc lập được: `python benchmarks/bench_runner.py run …` / `compare …`. |
 | `scenarios.json` | Danh sách endpoint và tham số tải. **Cùng một file cho cả hai lần chạy** — đây là điều kiện để so sánh công bằng. |
 | `provision_bench_db.ts` | Tạo database `cinema_bench` riêng trên cùng cluster để đo mà không đụng production. |
+| `TESTING.md` | **Toàn bộ test đúng/sai của dự án** — không phải hiệu năng. Có bảng tổng hợp và mục lục riêng. |
 | `results/2026-12-07-kaggle-redis/` | **Lần chạy hợp lệ** — xem [Kết quả chính](#kết-quả-chính---kaggle-2026-12-07-redis-bật). |
 | `results/2026-12-07-kaggle/` | Lần chạy đầu, **không dùng được** vì Redis bị tắt — giữ lại kèm giải thích để làm bằng chứng. |
 
