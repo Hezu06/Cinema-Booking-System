@@ -15,6 +15,14 @@ sau** khi tối ưu. Thiết kế để chạy trên Kaggle (không Docker, khô
 | `build_notebook.py` | Sinh ra file `.ipynb`. Sửa notebook bằng cách sửa file này rồi chạy lại — diff sẽ đọc được, và JSON notebook không bị hỏng. |
 | `bench_runner.py` | Engine đo. Chạy độc lập được: `python benchmarks/bench_runner.py run …` / `compare …`. |
 | `scenarios.json` | Danh sách endpoint và tham số tải. **Cùng một file cho cả hai lần chạy** — đây là điều kiện để so sánh công bằng. |
+| `provision_bench_db.ts` | Tạo database `cinema_bench` riêng trên cùng cluster để đo mà không đụng production. |
+| `results/2026-12-07-kaggle-redis/` | **Lần chạy hợp lệ** — xem [Kết quả chính](#kết-quả-chính---kaggle-2026-12-07-redis-bật). |
+| `results/2026-12-07-kaggle/` | Lần chạy đầu, **không dùng được** vì Redis bị tắt — giữ lại kèm giải thích để làm bằng chứng. |
+
+> **Kết quả tóm tắt:** cache-aside + rate limiting cho `mixed_reads` **+530% RPS** và p50
+> **−67%**, `showtimes` **+381%**. Hiệu suất dùng concurrency từ **41% lên 86%**. Đọc phần
+> [Kết quả chính](#kết-quả-chính---kaggle-2026-12-07-redis-bật) để biết con số nào dùng được và
+> con số nào chỉ là khoảng cách địa lý của Kaggle.
 
 ---
 
@@ -247,9 +255,13 @@ localhost. Nếu commit đó cũ hơn migration nào có `MODIFY COLUMN` không 
 ## Giới hạn đã biết
 
 1. **Rate limit** — xem mục An toàn. Số liệu remote bị chặn ở 300 request / 15 phút.
-2. **Một process** — không đo scale ngang, không đo tranh chấp đa replica.
-3. **RTT mạng tới DB chi phối latency.** Trên Kaggle, p50 100 ms cho một `SELECT` đơn bảng là bình
-   thường và **không** phải CPU của Express.
+2. **Một process** — không đo scale ngang, không đo tranh chấp đa replica. Deployment thật chạy
+   `numInstances: 2` (xem `render.yaml`), nên concurrency thực tế giữa hai process **không** được
+   đo ở đây.
+3. **RTT mạng tới DB và Redis chi phối latency.** Trên Kaggle mỗi lượt tới Upstash ≈ 223 ms và
+   tới TiDB ≈ 794 ms (suy ra từ lần chạy 2026-12-07). Đó là khoảng cách địa lý, **không** phải CPU
+   của Express. Mọi con số tuyệt đối trong bảng kết quả phải đọc theo tinh thần này; chỉ chiều và
+   tỉ lệ cải thiện là dùng được.
 4. **Redis phải bật thì phép so sánh mới có ý nghĩa.** Cache-aside là thứ được thêm vào giữa
    hai mốc. `RedisCacheService.get()` trả `null` khi không có client, nên tắt Redis khiến **cả
    before lẫn after** truy vấn DB mỗi request — đo như vậy chỉ thấy RTT tới TiDB, không thấy tác
@@ -263,6 +275,10 @@ localhost. Nếu commit đó cũ hơn migration nào có `MODIFY COLUMN` không 
    lần chạy, nên so sánh vẫn công bằng.
 6. **Cold start:** Prisma client và connection pool ấm dần trong vài giây đầu. Engine gửi
    `warmupRequests` (mặc định 3–6) trước khi đo và **loại** chúng khỏi kết quả.
+7. **Harness phải là bản mới nhất.** Lần chạy 2026-12-07 dùng dataset `hezu06/benchmarks` upload
+   **trước** khi `ipsPerScenario` giảm 40 → 20, nên file JSON ghi `ipsPerScenario: 40`. Không gây
+   cảnh báo ở lần đó chỉ vì hai lần đo cách nhau 20 phút. **Upload lại dataset** trước lần chạy
+   tới, nếu không chạy hai lần liên tiếp sẽ gặp lại `IP ADDRESS SPACE EXHAUSTED`.
 
 ### Về việc đợi giữa hai lần chạy
 
@@ -281,7 +297,146 @@ bằng `CBS_SKIP_COOLDOWN=1` nếu bạn biết mình đang làm gì.
 
 ---
 
-## Kết quả tham chiếu (máy dev, không phải Kaggle)
+## Kết quả chính - Kaggle 2026-12-07, Redis bật
+
+Đây là lần chạy **hợp lệ đầu tiên**: Redis kết nối được, server do chính notebook khởi động
+(`health` sẵn sàng sau 1.0 s, không phải 0.0 s như khi một process cũ còn giữ port), và hai lần
+đo cách nhau 19 phút 49 giây.
+
+Dữ liệu gốc: [`results/2026-12-07-kaggle-redis/`](results/2026-12-07-kaggle-redis/)
+(`before-20261207-094254.json`, `after-20261207-100242.json`).
+
+```
+Môi trường : Kaggle 4 vCPU / 31 GB, Node v22.23.4
+before     : 99a7c56   (chưa có cache, limiter, throttling)
+after      : d9c1b97   (có cache-aside + rate limiting)
+Redis      : Upstash, kết nối thành công
+```
+
+> ### ⚠️ Đọc con số tuyệt đối cho đúng
+>
+> **Đây là số đo trên Kaggle, không phải số tuyệt đối của hệ thống.** Kaggle đặt xa cả Upstash
+> lẫn TiDB Cloud, nên mỗi round-trip mạng tốn hàng trăm mili-giây:
+>
+> | Đường đi | p50 đo được |
+> |---|---|
+> | 1 lượt tới Redis (Upstash) | **~223 ms** |
+> | 1 lượt tới DB (TiDB) | **~794 ms** |
+>
+> Vì thế `441 ms` cho một lần đọc *cache hit* là con số của **khoảng cách địa lý**, không phải
+> của code. Trên production (Render Singapore → Upstash Singapore → TiDB Singapore) mỗi lượt chỉ
+> vài mili-giây và mọi giá trị tuyệt đối sẽ khác hoàn toàn.
+>
+> **Cái dùng được là chiều và độ lớn tương đối của cải thiện** — chúng đo *tỉ lệ*, ít phụ thuộc
+> khoảng cách.
+
+### Bảng so sánh
+
+| Scenario | conc | RPS before → after | p50 before → after | p95 before → after | 429 |
+|---|---|---|---|---|---|
+| `health_baseline` | 8 | 2 231 → 2 053 (**−8%**) | 3 → 3 ms | 6.7 → 6.9 ms | 0 / 0 |
+| `movies_steady` | 16 | 15.7 → **31.9 (+104%)** | 794 → **441 ms (−44%)** | 1 356 → **445 ms (−67%)** | 0 / 0 |
+| `cinemas_steady` | 8 | 11.4 → **16.3 (+42%)** | 459 → 440 ms (−4%) | 517 → **445 ms (−14%)** | 0 / 0 |
+| `showtimes_steady` | 8 | 2.9 → **13.9 (+381%)** | 1 608 → **492 ms (−69%)** | 2 003 → **655 ms (−67%)** | 0 / 0 |
+| `mixed_reads` | 24 | 7.3 → **46.0 (+530%)** | 1 349 → **446 ms (−67%)** | 4 319 → **474 ms (−89%)** | 0 / 0 |
+| `limiter_check` | 4 | 6.7 → 9.4 | 652 → 441 ms | 723 → 442 ms | 0 / **21** |
+| `probe_invalid_param` | 4 | 1 547 → 17.9 (**−99%**) | 2 → **223 ms** | 4.4 → 223 ms | 0 / 0 |
+
+CPU đỉnh 173% của một core (≈43% host 4 vCPU) ở **cả hai** bên. RSS đỉnh 268 → 325 MB.
+
+### Ba kết luận, kèm bằng chứng
+
+**1. Cache hoạt động thật — bằng chứng là độ ổn định, không phải tốc độ.**
+
+| | p50 → p95 (before) | p50 → p95 (after) |
+|---|---|---|
+| `movies` | 794 → 1 356 ms (**+71%**) | 441 → 445 ms (**+1%**) |
+| `cinemas` | 459 → 517 ms (+13%) | 440 → 445 ms (+1%) |
+
+Ở `after`, p95 chỉ cao hơn p50 **1%**. Đó là dấu hiệu của cache hit: mọi request đi cùng một
+đường, cùng chi phí. Ở `before`, p95 cao hơn 71% — biến thiên của một query DB thật. Nếu cache
+không hoạt động, `after` sẽ có biến thiên giống `before`.
+
+**2. Throughput tăng vì concurrency được dùng hiệu quả hơn, không phải vì CPU nhanh hơn.**
+
+Hiệu suất dùng concurrency = `RPS thực / (concurrency ÷ p50)`:
+
+| Scenario | before | after |
+|---|---|---|
+| `movies_steady` | 78% | **88%** |
+| `cinemas_steady` | 66% | **90%** |
+| `showtimes_steady` | 58% | **86%** |
+| `mixed_reads` | **41%** | **86%** |
+
+`mixed_reads` từ 41% lên 86%: trước đây mỗi worker phải chờ DB với thời gian biến động mạnh
+(p95 = 4 319 ms gấp 3.2× p50), nên phần lớn thời gian worker ngồi không. Latency ổn định làm
+cùng số worker đó phục vụ được nhiều request hơn gấp đôi.
+
+Đây là chỉ số nên trích dẫn nhất, vì nó là **tỉ lệ** nên không bị ảnh hưởng bởi khoảng cách
+địa lý.
+
+**3. Cái giá phải trả là một network hop mới tới Redis — thấy rõ ở `probe_invalid_param`.**
+
+```
+before: 2 ms      →  after: 223 ms     (chậm ~111×)
+```
+
+Endpoint này trả 400 ngay khi vào handler, **không chạm cache**. Nó chỉ đi qua `globalLimiter`
+dùng `RedisStore`, nên 223 ms chính là **một RTT tới Upstash**. Mô hình kiểm chứng:
+
+```
+probe  (1 RTT Redis)      = 223 ms
+movies (2 RTT Redis)      = 441 ms  ≈ 223 × 2
+cinemas (2 RTT Redis)     = 440 ms
+showtimes (2 RTT Redis)   = 492 ms
+```
+
+Mọi endpoint `/api/*` giờ chịu thêm một round-trip tới Redis cho rate limiting, bất kể có cache
+hit hay không. Trên production chi phí này là vài mili-giây; trên Kaggle nó là 223 ms vì
+khoảng cách. Đây là **đánh đổi có chủ đích** để nhiều instance chia sẻ chung một quota (xem
+`render.yaml` với `numInstances: 2`).
+
+### CPU: nút thắt là mạng, không phải tính toán
+
+Đọc biểu đồ CPU theo từng scenario:
+
+| Giai đoạn | CPU | Nghĩa |
+|---|---|---|
+| `health_baseline` | **100–173%** | in-process, không mạng → đây là CPU thật của Express |
+| `movies` / `cinemas` / `showtimes` | **~5–15%** | chờ Redis |
+| `probe_invalid_param` | **100–173%** | validation chạy CPU, không chạm cache |
+
+CPU chỉ cao ở hai scenario **không chạm mạng**. Mọi scenario truy cập cache đều có CPU gần 0 —
+xác nhận bằng số liệu rằng toàn bộ thời gian là chờ mạng, không phải xử lý.
+
+Vì vậy CPU/RSS **không** phản ánh chất lượng code ở đây; chúng phản ánh việc process đang chờ.
+
+### RSS: tăng nhẹ, không rò rỉ
+
+```
+before: đỉnh 268 MB, cuối 183 MB
+after : đỉnh 325 MB, cuối 231 MB   (+48 MB)
+```
+
++48 MB là ioredis client cộng buffer serialize/deserialize cache — hợp lý.
+
+Biểu đồ có những cú giảm lớn (268→148 MB ở 27 s; 325→195 MB ở 21 s). Đó là **major GC của V8**,
+không phải restart: pid giữ nguyên và `health_baseline` chạy tiếp ngay sau đó. Sau mỗi lần GC,
+RSS ổn định đến cuối lần đo.
+
+### Một outlier đáng điều tra
+
+`cinemas_steady` ở `before` có **max = 7 419 ms** trong khi p95 chỉ 517 ms. Một request đơn lẻ
+chờ gấp 14 lần p95 — nghi connection pool cạn (`connectionLimit: 10` trong
+`src/data-access/prisma/client.ts`). Không ảnh hưởng kết luận, nhưng đáng xem nếu muốn tối ưu
+tiếp.
+
+---
+
+## Kết quả tham chiếu phụ (máy dev 12 vCPU)
+
+Số này đo trên máy dev có RTT thấp tới TiDB, nên **gần với production hơn** về giá trị tuyệt
+đối. Dùng để đối chiếu chiều hướng, không để so trực tiếp với bảng Kaggle ở trên.
 
 12 vCPU / 24 GB, Node 24.18, TiDB Cloud Singapore, `REDIS_URL` bật (Upstash). `before = 99a7c56`,
 `after = d9c1b97`, cùng `scenarios.json`:
@@ -323,9 +478,8 @@ Peak CPU 123% → 169% của một core; peak RSS 348 → 295 MB.
   Nói cách khác, `before` nhanh vì nó **thiếu tính năng**, không phải vì code tốt hơn — so sánh
   này giống so xe đạp với xe hơi về số bánh.
 
-  Nếu tắt Redis (`CBS_NO_REDIS=1`), chi phí limiter giảm xuống: đo riêng một lần cho
-  ~37 ms/request (so với ~14 ms khi dùng in-memory). Đây là **giá phải trả có chủ đích** của
-  rate limiting tập trung, không phải lỗi.
+  Bảng Kaggle ở trên đo đúng trường hợp **có Redis** và cho cùng kết luận với con số rõ ràng
+  hơn: 2 → 223 ms, tức một RTT tới Upstash.
 - **`limiter_check`**: `before` 320/320 thành công (không có limiter); `after` ~299 thành công rồi
   429. Đây là hành vi được thiết kế.
 

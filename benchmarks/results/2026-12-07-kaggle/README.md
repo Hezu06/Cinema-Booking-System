@@ -1,4 +1,13 @@
-# Kết quả benchmark — 2026-12-07 (Kaggle)
+# Kết quả benchmark — 2026-12-07 (Kaggle) — KHÔNG DÙNG ĐƯỢC
+
+> **Lần chạy này đã bị thay thế.** Xem
+> [`../2026-12-07-kaggle-redis/`](../2026-12-07-kaggle-redis/) và mục
+> [Kết quả chính](../../README.md#-kết-quả-chính--kaggle-2026-12-07-redis-bật) trong README.
+>
+> Notebook trong lần này **xoá `REDIS_URL`** trước khi bật server, nên cache là no-op ở cả hai
+> mốc và phép so sánh không đo được tác dụng của cache — vốn là thứ duy nhất được thêm vào giữa
+> hai commit đó. Thư mục này được giữ lại làm bằng chứng cho thấy harness đã phát hiện ra vấn đề
+> và vì sao cần bật Redis.
 
 Lần chạy đầu tiên trên Kaggle: so sánh commit `99a7c56` (before) với `d9c1b97` (after).
 Kỹ thuật chạy thành công. **Nhưng kết quả không đủ tin cậy để kết luận cải tiến** — lý do
