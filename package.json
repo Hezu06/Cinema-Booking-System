@@ -29,7 +29,8 @@
     "test:ingress": "tsx scripts/test-ingress-and-throttling.ts",
     "test:abandoned-checkout": "tsx scripts/test-abandoned-checkout.ts",
     "test:health-resilience": "tsx scripts/test-health-and-resilience.ts",
-    "test:expiration": "tsx scripts/test-expiration.ts"
+    "test:expiration": "tsx scripts/test-expiration.ts",
+    "test:outbox": "tsx scripts/test-outbox.ts"
   },
   "repository": {
     "type": "git",
